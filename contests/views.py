@@ -1,0 +1,606 @@
+import json
+import logging
+import threading
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.db import connection, transaction
+from django.db.models import Count
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
+
+from . import payments
+from .judge import judge_tests
+from .models import (
+    Contest,
+    Hint,
+    HintUnlock,
+    Payment,
+    ProctorEvent,
+    Problem,
+    RecordingChunk,
+    Registration,
+    Submission,
+    Team,
+)
+from .scoring import build_leaderboard
+
+log = logging.getLogger(__name__)
+User = get_user_model()
+
+MAX_SOURCE_CHARS = 64_000
+PROCTOR_KINDS = {
+    "setup_ok", "wrong_surface", "screen_stopped", "camera_stopped", "mic_stopped",
+    "tab_hidden", "tab_visible", "window_blur", "window_focus", "fullscreen_exit",
+    "paste", "multiple_faces", "no_face", "note",
+}
+
+
+def err(message, code="error", http=400, **extra):
+    return Response({"detail": message, "code": code, **extra}, status=http)
+
+
+# ---------- helpers ----------
+def visible_contests(user):
+    qs = Contest.objects.all()
+    if not (user and user.is_authenticated and user.is_staff):
+        qs = qs.filter(status=Contest.Status.PUBLISHED)
+    return qs
+
+
+def get_contest(request, slug):
+    return get_object_or_404(visible_contests(request.user), slug=slug)
+
+
+def team_payload(team):
+    if not team:
+        return None
+    members = [m.user.get_full_name() or m.user.username for m in team.members.select_related("user")]
+    return {"id": team.id, "name": team.name, "invite_code": team.invite_code, "members": members}
+
+
+def reg_payload(reg):
+    if not reg:
+        return None
+    return {
+        "uid": str(reg.uid),
+        "track": reg.track,
+        "payment_status": reg.payment_status,
+        "amount_kes": str(reg.amount_kes),
+        "prize_eligible": reg.prize_eligible,
+        "can_compete": reg.can_compete,
+        "proctor_consent": bool(reg.proctor_consent_at),
+        "proctor_setup_ok": bool(reg.proctor_setup_ok_at),
+        "verification_status": reg.verification_status,
+        "disqualified": reg.disqualified,
+        "team": team_payload(reg.team),
+    }
+
+
+def contest_payload(contest, user=None, full=False):
+    now = timezone.now()
+    data = {
+        "slug": contest.slug,
+        "title": contest.title,
+        "tagline": contest.tagline,
+        "phase": contest.phase(now),
+        "starts_at": contest.starts_at,
+        "ends_at": contest.ends_at,
+        "registration_closes_at": contest.registration_closes_at,
+        "registration_open": contest.registration_open(now),
+        "entry_fee_kes": str(contest.entry_fee_kes),
+        "prizes": {"first": contest.prize_1, "second": contest.prize_2, "third": contest.prize_3},
+        "allow_teams": contest.allow_teams,
+        "max_team_size": contest.max_team_size,
+        "allow_lite_track": contest.allow_lite_track,
+        "require_proctoring": contest.require_proctoring,
+        "languages": contest.allowed_languages,
+        "freeze_minutes": contest.freeze_minutes,
+        "results_released": contest.results_released,
+        "participants": contest.registrations.exclude(payment_status=Registration.Pay.PENDING).count(),
+        "server_time": now,
+    }
+    if full:
+        data.update({"description": contest.description, "rules": contest.rules})
+        reg = None
+        if user and user.is_authenticated:
+            reg = contest.registrations.filter(user=user).select_related("team").first()
+        data["my_registration"] = reg_payload(reg)
+    return data
+
+
+def get_registration(request, contest):
+    return Registration.objects.filter(contest=contest, user=request.user).select_related("team").first()
+
+
+def require_competing(request, contest, need_running=True):
+    reg = get_registration(request, contest)
+    if not reg:
+        raise PermissionDenied({"detail": "You are not registered for this contest.", "code": "not_registered"})
+    if reg.disqualified:
+        raise PermissionDenied({"detail": "This entry was disqualified.", "code": "disqualified"})
+    if not reg.can_compete:
+        raise PermissionDenied({"detail": "Payment is not confirmed yet.", "code": "payment_required"})
+    if need_running and contest.phase() != "running":
+        raise PermissionDenied({"detail": "The contest is not running.", "code": "not_running"})
+    if contest.require_proctoring and reg.track == Registration.Track.FULL and not reg.proctor_setup_ok_at:
+        raise PermissionDenied({"detail": "Finish the screen, camera and microphone check first.", "code": "proctor_setup_required"})
+    return reg
+
+
+def problem_payload(problem, reg, show_editorial):
+    best = 0
+    for s in Submission.objects.filter(registration=reg, problem=problem, status=Submission.Status.DONE):
+        best = max(best, s.score)
+    unlocked_ids = set(HintUnlock.objects.filter(registration=reg, hint__problem=problem).values_list("hint_id", flat=True))
+    hints = []
+    for h in problem.hints.all():
+        item = {"id": h.id, "cost_points": h.cost_points, "unlocked": h.id in unlocked_ids}
+        if h.id in unlocked_ids:
+            item["text"] = h.text
+        hints.append(item)
+    data = {
+        "id": problem.id,
+        "order": problem.order,
+        "title": problem.title,
+        "statement": problem.statement,
+        "points": problem.points,
+        "cpu_time_limit": problem.cpu_time_limit,
+        "samples": [{"input": t.input_data, "expected": t.expected_output} for t in problem.tests.all() if t.is_sample],
+        "hints": hints,
+        "my_best_score": best,
+    }
+    if show_editorial:
+        data["editorial"] = problem.editorial
+    return data
+
+
+# ---------- auth ----------
+class RegisterAccount(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        d = request.data
+        email = (d.get("email") or "").strip().lower()
+        password = d.get("password") or ""
+        full_name = (d.get("full_name") or "").strip()
+        if "@" not in email or not full_name:
+            return err("Full name and a valid email are required.", "invalid")
+        if User.objects.filter(username=email).exists():
+            return err("An account with this email already exists.", "exists")
+        try:
+            validate_password(password)
+        except ValidationError as e:
+            return err(" ".join(e.messages), "weak_password")
+        first, _, last = full_name.partition(" ")
+        user = User.objects.create_user(username=email, email=email, password=password, first_name=first, last_name=last)
+        return Response({"id": user.id, "email": user.email}, status=201)
+
+
+class Me(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        u = request.user
+        return Response({"id": u.id, "email": u.email, "full_name": u.get_full_name() or u.username, "is_staff": u.is_staff})
+
+
+# ---------- contests ----------
+class ContestList(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        return Response([contest_payload(c) for c in visible_contests(request.user)])
+
+
+class ContestDetail(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, slug):
+        return Response(contest_payload(get_contest(request, slug), request.user, full=True))
+
+
+class ContestRegisterView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        d = request.data
+        if not contest.registration_open():
+            return err("Registration is closed.", "registration_closed")
+        if Registration.objects.filter(contest=contest, user=request.user).exists():
+            return err("You are already registered.", "already_registered", 409)
+        if contest.registrations.count() >= contest.max_participants:
+            return err("This contest is full.", "full")
+        track = d.get("track", "full")
+        if track not in ("full", "lite") or (track == "lite" and not contest.allow_lite_track):
+            return err("Invalid track.", "invalid_track")
+        if not d.get("accept_rules"):
+            return err("You must accept the rules.", "rules_required")
+        if track == "full" and contest.require_proctoring and not d.get("proctor_consent"):
+            return err("Consent to screen, camera and microphone recording is required for the full track.", "consent_required")
+
+        team = None
+        mode = d.get("team_mode", "solo")
+        if mode != "solo":
+            if not contest.allow_teams:
+                return err("Teams are not allowed in this contest.", "no_teams")
+            if mode == "create":
+                name = (d.get("team_name") or "").strip()
+                if not name:
+                    return err("Team name required.", "team_name")
+                if Team.objects.filter(contest=contest, name__iexact=name).exists():
+                    return err("That team name is taken.", "team_name_taken")
+                team = Team.objects.create(contest=contest, name=name, captain=request.user)
+            elif mode == "join":
+                code = (d.get("invite_code") or "").strip().upper()
+                team = Team.objects.filter(contest=contest, invite_code=code).first()
+                if not team:
+                    return err("Invite code not found.", "bad_invite")
+                if team.members.count() >= contest.max_team_size:
+                    return err("That team is full.", "team_full")
+            else:
+                return err("Invalid team mode.", "invalid")
+
+        now = timezone.now()
+        fee = contest.entry_fee_kes
+        reg = Registration.objects.create(
+            contest=contest,
+            user=request.user,
+            team=team,
+            track=track,
+            amount_kes=fee,
+            payment_status=Registration.Pay.WAIVED if fee <= 0 else Registration.Pay.PENDING,
+            rules_accepted_at=now,
+            proctor_consent_at=now if d.get("proctor_consent") else None,
+            verification_status=Registration.Verify.NOT_REQUIRED,
+        )
+        out = {"registration": reg_payload(reg)}
+        if fee > 0:
+            try:
+                out["payment"] = payments.start_payment(reg, request.user.email)
+            except Exception:
+                log.exception("Could not start payment")
+                out["payment_error"] = "Could not start payment. Use 'Pay now' on the contest page to retry."
+        return Response(out, status=201)
+
+
+class ContestPayView(APIView):
+    """Re-start payment for a registration that is still pending."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg:
+            return err("Not registered.", "not_registered", 404)
+        if reg.payment_status != Registration.Pay.PENDING:
+            return err("Nothing to pay.", "no_payment_needed")
+        try:
+            return Response(payments.start_payment(reg, request.user.email))
+        except Exception:
+            log.exception("Could not start payment")
+            return err("Could not start payment, try again.", "payment_error", 502)
+
+
+class ContestMe(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug):
+        contest = get_contest(request, slug)
+        return Response({"registration": reg_payload(get_registration(request, contest))})
+
+
+class PaymentVerify(APIView):
+    """Frontend calls this after redirect from Paystack. The webhook is the main confirmation."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        ref = request.query_params.get("reference", "")
+        pay = Payment.objects.filter(reference=ref, registration__user=request.user).select_related("registration").first()
+        if not pay:
+            return err("Unknown reference.", "unknown", 404)
+        if pay.status != "success" and settings.PAYSTACK_SECRET_KEY:
+            try:
+                if payments.verify_with_paystack(ref):
+                    payments.mark_paid(ref)
+            except Exception:
+                log.exception("verify failed")
+        pay.refresh_from_db()
+        pay.registration.refresh_from_db()
+        return Response({"status": pay.status, "payment_status": pay.registration.payment_status})
+
+
+class PaymentSimulate(APIView):
+    """DEV ONLY: confirms a simulated payment. Disabled when DEBUG is off or a Paystack key is set."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        if not settings.DEBUG or settings.PAYSTACK_SECRET_KEY:
+            return err("Not available.", "forbidden", 403)
+        ref = request.data.get("reference", "")
+        if not Payment.objects.filter(reference=ref, registration__user=request.user).exists():
+            return err("Unknown reference.", "unknown", 404)
+        payments.mark_paid(ref, {"simulated": True})
+        return Response({"ok": True})
+
+
+class PaystackWebhook(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = []
+
+    def post(self, request):
+        raw = request.body
+        if not payments.valid_webhook_signature(raw, request.headers.get("x-paystack-signature", "")):
+            return Response(status=401)
+        try:
+            event = json.loads(raw)
+        except ValueError:
+            return Response(status=400)
+        if event.get("event") == "charge.success":
+            data = event.get("data", {})
+            ref = data.get("reference", "")
+            pay = Payment.objects.filter(reference=ref).first()
+            if pay and int(data.get("amount", -1)) == int(pay.amount_kes * 100):
+                payments.mark_paid(ref, event)
+        return Response({"ok": True})
+
+
+# ---------- problems & judging ----------
+class ProblemList(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug):
+        contest = get_contest(request, slug)
+        phase = contest.phase()
+        if phase == "upcoming" and not request.user.is_staff:
+            return err("Problems appear when the contest starts.", "not_started", 403)
+        reg = require_competing(request, contest, need_running=False)
+        show_editorial = phase == "ended" and contest.results_released
+        return Response({
+            "problems": [problem_payload(p, reg, show_editorial) for p in contest.problems.prefetch_related("tests", "hints")],
+            "phase": phase,
+            "server_time": timezone.now(),
+        })
+
+
+def judge_submission(submission_id):
+    from .models import Submission as S
+
+    try:
+        sub = S.objects.select_related("problem").get(id=submission_id)
+        sub.status = S.Status.RUNNING
+        sub.save(update_fields=["status"])
+        tests = list(sub.problem.tests.all())
+        verdict, passed, results = judge_tests(sub.source_code, sub.language_id, tests, sub.problem.cpu_time_limit, sub.problem.memory_limit_kb)
+        total = len(tests)
+        sub.verdict, sub.passed, sub.total, sub.results = verdict, passed, total, results
+        sub.score = round(sub.problem.points * passed / total) if total else 0
+        sub.status = S.Status.ERROR if verdict == "judge_error" else S.Status.DONE
+        sub.save()
+    except Exception:
+        log.exception("judging failed")
+        S.objects.filter(id=submission_id).update(status=S.Status.ERROR, verdict="judge_error")
+    finally:
+        if settings.JUDGE_MODE == "thread":
+            connection.close()
+
+
+def submission_payload(s):
+    return {
+        "id": s.id, "problem": s.problem_id, "language_id": s.language_id, "status": s.status,
+        "verdict": s.verdict, "passed": s.passed, "total": s.total, "score": s.score,
+        "created_at": s.created_at,
+    }
+
+
+def check_language(contest, language_id):
+    return any(l.get("id") == language_id for l in contest.allowed_languages)
+
+
+class SubmitView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "submit"
+
+    def post(self, request, slug, pid):
+        contest = get_contest(request, slug)
+        reg = require_competing(request, contest)
+        problem = get_object_or_404(Problem, id=pid, contest=contest)
+        try:
+            language_id = int(request.data.get("language_id"))
+        except (TypeError, ValueError):
+            return err("language_id required.", "invalid")
+        source = request.data.get("source_code") or ""
+        if not check_language(contest, language_id):
+            return err("That language is not allowed in this contest.", "bad_language")
+        if not source.strip() or len(source) > MAX_SOURCE_CHARS:
+            return err("Code is empty or too long.", "bad_source")
+        sub = Submission.objects.create(registration=reg, problem=problem, language_id=language_id, source_code=source)
+        if settings.JUDGE_MODE == "sync":
+            judge_submission(sub.id)
+            sub.refresh_from_db()
+        else:
+            threading.Thread(target=judge_submission, args=(sub.id,), daemon=True).start()
+        return Response(submission_payload(sub), status=202)
+
+
+class RunSamplesView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "run"
+
+    def post(self, request, slug, pid):
+        contest = get_contest(request, slug)
+        require_competing(request, contest)
+        problem = get_object_or_404(Problem, id=pid, contest=contest)
+        try:
+            language_id = int(request.data.get("language_id"))
+        except (TypeError, ValueError):
+            return err("language_id required.", "invalid")
+        source = request.data.get("source_code") or ""
+        if not check_language(contest, language_id) or not source.strip() or len(source) > MAX_SOURCE_CHARS:
+            return err("Bad language or code.", "invalid")
+        tests = list(problem.tests.filter(is_sample=True))
+        verdict, passed, results = judge_tests(source, language_id, tests, problem.cpu_time_limit, problem.memory_limit_kb)
+        return Response({"verdict": verdict, "passed": passed, "total": len(tests), "results": results})
+
+
+class MySubmissions(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg:
+            return Response([])
+        qs = Submission.objects.filter(registration=reg).order_by("-created_at")[:100]
+        return Response([submission_payload(s) for s in qs])
+
+
+class SubmissionDetail(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, slug, sid):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        sub = get_object_or_404(Submission, id=sid, registration=reg)
+        d = submission_payload(sub)
+        d["results"] = sub.results
+        return Response(d)
+
+
+class HintUnlockView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, slug, pid, hid):
+        contest = get_contest(request, slug)
+        reg = require_competing(request, contest)
+        hint = get_object_or_404(Hint, id=hid, problem_id=pid, problem__contest=contest)
+        HintUnlock.objects.get_or_create(registration=reg, hint=hint)
+        return Response({"id": hint.id, "text": hint.text, "cost_points": hint.cost_points})
+
+
+# ---------- leaderboard ----------
+class LeaderboardView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, slug):
+        contest = get_contest(request, slug)
+        now = timezone.now()
+        phase = contest.phase(now)
+        is_staff = request.user.is_authenticated and request.user.is_staff
+        frozen, before = False, None
+        if not is_staff:
+            if phase == "running" and now >= contest.freeze_at:
+                frozen, before = True, contest.freeze_at
+            elif phase == "ended" and not contest.results_released:
+                frozen, before = True, contest.freeze_at
+        rows = [] if phase == "upcoming" else build_leaderboard(contest, before=before)
+        if request.query_params.get("eligible") == "1":
+            rows = [r for r in rows if r["prize_eligible"]]
+            for i, r in enumerate(rows, start=1):
+                r["rank"] = i
+        return Response({
+            "frozen": frozen,
+            "phase": phase,
+            "results_released": contest.results_released,
+            "problems": [{"id": p.id, "title": p.title, "points": p.points} for p in contest.problems.all()],
+            "rows": rows,
+            "server_time": now,
+        })
+
+
+# ---------- proctoring ----------
+class ProctorEventView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proctor"
+
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg or not reg.can_compete:
+            return err("Not registered or not paid.", "not_registered", 403)
+        kind = request.data.get("kind", "")
+        if kind not in PROCTOR_KINDS:
+            return err("Unknown event kind.", "invalid")
+        detail = request.data.get("detail") or {}
+        if not isinstance(detail, dict) or len(json.dumps(detail)) > 4000:
+            return err("Bad detail.", "invalid")
+        client_time = parse_datetime(request.data.get("client_time") or "") if request.data.get("client_time") else None
+        if kind == "setup_ok":
+            # The browser reports displaySurface; only a full monitor share counts.
+            if detail.get("display_surface") != "monitor" or not (detail.get("camera") and detail.get("microphone")):
+                ProctorEvent.objects.create(registration=reg, kind="wrong_surface", detail=detail, client_time=client_time)
+                return err("Share your ENTIRE screen and allow camera and microphone.", "setup_failed")
+            reg.proctor_setup_ok_at = timezone.now()
+            reg.save(update_fields=["proctor_setup_ok_at"])
+        ProctorEvent.objects.create(registration=reg, kind=kind, detail=detail, client_time=client_time)
+        return Response({"ok": True}, status=201)
+
+
+class RecordingChunkView(APIView):
+    """Receives small recording chunks. v1 stores via Django storage; Devin moves this to presigned S3 uploads."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proctor"
+
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg or not reg.can_compete:
+            return err("Not registered or not paid.", "not_registered", 403)
+        if reg.track != Registration.Track.FULL:
+            return err("Recording is only for the full track.", "invalid")
+        kind = request.data.get("kind")
+        f = request.FILES.get("file")
+        try:
+            seq = int(request.data.get("seq"))
+        except (TypeError, ValueError):
+            return err("seq required.", "invalid")
+        if kind not in ("screen", "camera") or not f:
+            return err("kind and file required.", "invalid")
+        if f.size > settings.MAX_CHUNK_BYTES:
+            return err("Chunk too large.", "too_large", 413)
+        chunk, created = RecordingChunk.objects.get_or_create(
+            registration=reg, kind=kind, seq=seq, defaults={"file": f, "size_bytes": f.size}
+        )
+        return Response({"ok": True, "duplicate": not created}, status=201 if created else 200)
+
+
+# ---------- staff review ----------
+class StaffFlagsView(APIView):
+    """Quick overview for reviewers: who has flags, how many recording chunks, verification status."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        out = []
+        for reg in contest.registrations.select_related("user"):
+            kinds = dict(reg.proctor_events.values_list("kind").annotate(n=Count("id")))
+            out.append({
+                "registration": str(reg.uid),
+                "user": reg.user.email,
+                "track": reg.track,
+                "payment_status": reg.payment_status,
+                "events": kinds,
+                "chunks": reg.chunks.count(),
+                "verification_status": reg.verification_status,
+                "disqualified": reg.disqualified,
+            })
+        out.sort(key=lambda r: -sum(v for k, v in r["events"].items() if k not in ("setup_ok", "tab_visible", "window_focus")))
+        return Response(out)

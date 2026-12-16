@@ -1,0 +1,32 @@
+from django.urls import path
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
+
+from . import views as v
+
+urlpatterns = [
+    # auth (login with username = email)
+    path("auth/register/", v.RegisterAccount.as_view()),
+    path("auth/token/", TokenObtainPairView.as_view()),
+    path("auth/token/refresh/", TokenRefreshView.as_view()),
+    path("auth/me/", v.Me.as_view()),
+    # contests
+    path("contests/", v.ContestList.as_view()),
+    path("contests/<slug:slug>/", v.ContestDetail.as_view()),
+    path("contests/<slug:slug>/register/", v.ContestRegisterView.as_view()),
+    path("contests/<slug:slug>/pay/", v.ContestPayView.as_view()),
+    path("contests/<slug:slug>/me/", v.ContestMe.as_view()),
+    path("contests/<slug:slug>/problems/", v.ProblemList.as_view()),
+    path("contests/<slug:slug>/problems/<int:pid>/submit/", v.SubmitView.as_view()),
+    path("contests/<slug:slug>/problems/<int:pid>/run/", v.RunSamplesView.as_view()),
+    path("contests/<slug:slug>/problems/<int:pid>/hints/<int:hid>/unlock/", v.HintUnlockView.as_view()),
+    path("contests/<slug:slug>/submissions/", v.MySubmissions.as_view()),
+    path("contests/<slug:slug>/submissions/<int:sid>/", v.SubmissionDetail.as_view()),
+    path("contests/<slug:slug>/leaderboard/", v.LeaderboardView.as_view()),
+    path("contests/<slug:slug>/proctor/events/", v.ProctorEventView.as_view()),
+    path("contests/<slug:slug>/proctor/chunks/", v.RecordingChunkView.as_view()),
+    path("staff/contests/<slug:slug>/flags/", v.StaffFlagsView.as_view()),
+    # payments
+    path("payments/verify/", v.PaymentVerify.as_view()),
+    path("payments/simulate/", v.PaymentSimulate.as_view()),
+    path("payments/webhook/paystack/", v.PaystackWebhook.as_view()),
+]
