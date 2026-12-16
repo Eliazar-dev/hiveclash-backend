@@ -115,6 +115,8 @@ def run_code(source_code, language_id, stdin, cpu_time_limit=2.0, memory_limit_k
         )
         r.raise_for_status()
         return _parse_submission(r.json())
+    except requests.Timeout:
+        return {"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": "Judge timed out — the judge may be busy, please retry.", "time": None, "memory": None}
     except Exception as exc:  # network, auth, 4xx/5xx
         return _judge_error_out(exc)
 
@@ -140,6 +142,8 @@ def run_batch(source_code, language_id, stdins, cpu_time_limit, memory_limit_kb)
         if not isinstance(data, list) or len(data) != len(stdins):
             raise ValueError("unexpected batch response")
         return [_parse_submission(d) for d in data]
+    except requests.Timeout:
+        return [{"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": "Judge timed out — the judge may be busy, please retry.", "time": None, "memory": None} for _ in stdins]
     except Exception as exc:
         _judge_error_out(exc)
         return None

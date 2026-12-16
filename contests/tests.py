@@ -251,6 +251,50 @@ class ContestFlowTests(APITestCase):
             self.assertEqual(rows[0]["chunks"], 1)
             self.assertEqual(rows[0]["events"]["tab_hidden"], 1)
 
+    def test_presign_unavailable_without_r2(self):
+        self.register_and_pay("np@x.ke")
+        self.finish_proctor_setup()
+        r = self.client.post("/api/contests/test-cup/proctor/chunks/presign/", {"kind": "screen", "seq": 0}, format="json")
+        self.assertEqual(r.status_code, 404)
+        self.assertEqual(r.json()["code"], "presign_unavailable")
+
+    @override_settings(USE_R2=True)
+    def test_r2_presign_and_key_registration(self):
+        self.register_and_pay("r2@x.ke")
+        self.finish_proctor_setup()
+        with mock.patch("contests.storage.presign_put", return_value="https://r2.example/put") as pp, \
+             mock.patch("contests.storage.head_size", return_value=4321):
+            pre = self.client.post("/api/contests/test-cup/proctor/chunks/presign/", {"kind": "screen", "seq": 0, "content_type": "video/webm"}, format="json")
+            self.assertEqual(pre.status_code, 200, pre.content)
+            self.assertEqual(pre.json()["upload_url"], "https://r2.example/put")
+            key = pre.json()["key"]
+            self.assertIn("/screen/0.webm", key)
+            # key outside this registration's prefix is rejected
+            bad = self.client.post("/api/contests/test-cup/proctor/chunks/", {"kind": "screen", "seq": 1, "key": "proctor/test-cup/other/screen/1.webm"}, format="json")
+            self.assertEqual(bad.status_code, 400)
+            ok = self.client.post("/api/contests/test-cup/proctor/chunks/", {"kind": "screen", "seq": 0, "key": key}, format="json")
+            self.assertEqual(ok.status_code, 201, ok.content)
+            from .models import RecordingChunk
+            chunk = RecordingChunk.objects.get()
+            self.assertEqual(chunk.size_bytes, 4321)
+            self.assertEqual(chunk.file.name, key)
+            # idempotent retry
+            again = self.client.post("/api/contests/test-cup/proctor/chunks/", {"kind": "screen", "seq": 0, "key": key}, format="json")
+            self.assertEqual(again.status_code, 200)
+            self.assertTrue(again.json()["duplicate"])
+        # object missing in R2 → 409
+        with mock.patch("contests.storage.head_size", return_value=None):
+            miss = self.client.post("/api/contests/test-cup/proctor/chunks/", {"kind": "camera", "seq": 0, "key": key.replace("screen", "camera")}, format="json")
+            self.assertEqual(miss.status_code, 409)
+        # staff gets a short-lived signed URL
+        staff = User.objects.create_user("rev@x.ke", "rev@x.ke", "S3cure-pass-42", is_staff=True)
+        self.client.force_authenticate(staff)
+        with mock.patch("contests.storage.presign_get", return_value="https://r2.example/signed") as pg:
+            r = self.client.get("/api/staff/contests/test-cup/chunks/%d/" % chunk.id)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["url"], "https://r2.example/signed")
+            pg.assert_called_once()
+
     @override_settings(PAYSTACK_SECRET_KEY="sk_test_secret", DEBUG=False)
     def test_paystack_webhook_signature_and_amount(self):
         self.auth(self.make_user("w@x.ke"))

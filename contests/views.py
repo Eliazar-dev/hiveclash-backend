@@ -18,7 +18,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from . import payments
+from . import payments, storage
 from .judge import judge_tests
 from .models import (
     Contest,
@@ -557,26 +557,84 @@ class ProctorEventView(APIView):
         return Response({"ok": True}, status=201)
 
 
-class RecordingChunkView(APIView):
-    """Receives small recording chunks. v1 stores via Django storage; Devin moves this to presigned S3 uploads."""
+def _proctor_registration(request, slug):
+    """Shared guard for chunk upload endpoints: registered, paid, full track."""
+    contest = get_contest(request, slug)
+    reg = get_registration(request, contest)
+    if not reg or not reg.can_compete:
+        raise PermissionDenied({"detail": "Not registered or not paid.", "code": "not_registered"})
+    if reg.track != Registration.Track.FULL:
+        raise PermissionDenied({"detail": "Recording is only for the full track.", "code": "invalid"})
+    return contest, reg
+
+
+class ProctorChunkPresignView(APIView):
+    """Returns a presigned PUT URL so the browser uploads the chunk straight to R2.
+
+    404 'presign_unavailable' when R2 is not configured — the client then falls
+    back to posting the chunk through Django (local dev / small deploys).
+    """
     permission_classes = [IsAuthenticated]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "proctor"
 
     def post(self, request, slug):
-        contest = get_contest(request, slug)
-        reg = get_registration(request, contest)
-        if not reg or not reg.can_compete:
-            return err("Not registered or not paid.", "not_registered", 403)
-        if reg.track != Registration.Track.FULL:
-            return err("Recording is only for the full track.", "invalid")
+        contest, reg = _proctor_registration(request, slug)
+        if not settings.USE_R2:
+            return err("Direct-to-storage uploads are not configured.", "presign_unavailable", 404)
         kind = request.data.get("kind")
-        f = request.FILES.get("file")
         try:
             seq = int(request.data.get("seq"))
         except (TypeError, ValueError):
             return err("seq required.", "invalid")
-        if kind not in ("screen", "camera") or not f:
+        content_type = request.data.get("content_type") or "video/webm"
+        if kind not in ("screen", "camera") or content_type not in ("video/webm", "video/mp4"):
+            return err("kind and a supported content_type required.", "invalid")
+        key = storage.chunk_key(contest.slug, reg.uid, kind, seq)
+        return Response({
+            "upload_url": storage.presign_put(key, content_type),
+            "key": key,
+            "content_type": content_type,
+            "expires_in": 300,
+        })
+
+
+class RecordingChunkView(APIView):
+    """Registers a recording chunk. Two modes:
+    - JSON {kind, seq, key}: chunk was already PUT to R2 via the presigned URL.
+    - multipart {kind, seq, file}: chunk uploaded through Django (dev/fallback).
+    """
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proctor"
+
+    def post(self, request, slug):
+        contest, reg = _proctor_registration(request, slug)
+        kind = request.data.get("kind")
+        try:
+            seq = int(request.data.get("seq"))
+        except (TypeError, ValueError):
+            return err("seq required.", "invalid")
+        if kind not in ("screen", "camera"):
+            return err("kind and file required.", "invalid")
+
+        key = request.data.get("key")
+        if key:
+            if not settings.USE_R2:
+                return err("Object storage is not configured.", "storage_unavailable", 400)
+            prefix = f"proctor/{contest.slug}/{reg.uid}/"
+            if not key.startswith(prefix) or ".." in key:
+                return err("Bad key.", "invalid")
+            size = storage.head_size(key)
+            if size is None:
+                return err("Upload not found — PUT the file to the presigned URL first.", "missing_object", 409)
+            chunk, created = RecordingChunk.objects.get_or_create(
+                registration=reg, kind=kind, seq=seq, defaults={"file": key, "size_bytes": size}
+            )
+            return Response({"ok": True, "duplicate": not created}, status=201 if created else 200)
+
+        f = request.FILES.get("file")
+        if not f:
             return err("kind and file required.", "invalid")
         if f.size > settings.MAX_CHUNK_BYTES:
             return err("Chunk too large.", "too_large", 413)
@@ -584,6 +642,18 @@ class RecordingChunkView(APIView):
             registration=reg, kind=kind, seq=seq, defaults={"file": f, "size_bytes": f.size}
         )
         return Response({"ok": True, "duplicate": not created}, status=201 if created else 200)
+
+
+class StaffChunkUrlView(APIView):
+    """Staff-only: short-lived URL to review one recording chunk (signed GET on R2)."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug, cid):
+        contest = get_object_or_404(Contest, slug=slug)
+        chunk = get_object_or_404(RecordingChunk, id=cid, registration__contest=contest)
+        if settings.USE_R2:
+            return Response({"url": storage.presign_get(chunk.file.name), "expires_in": 300})
+        return Response({"url": chunk.file.url, "expires_in": None})
 
 
 # ---------- staff review ----------

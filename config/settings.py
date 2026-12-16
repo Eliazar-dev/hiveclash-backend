@@ -6,6 +6,7 @@ from pathlib import Path
 import dj_database_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ON_VERCEL = bool(os.environ.get("VERCEL"))
 
 # Minimal .env loader (no dependency): real environment variables always win.
 _env_file = BASE_DIR / ".env"
@@ -69,9 +70,11 @@ TEMPLATES = [
 ]
 WSGI_APPLICATION = "config.wsgi.application"
 
+# Serverless (Vercel): no persistent DB connections; Neon pooled string is used.
 DATABASES = {
     "default": dj_database_url.config(
-        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}", conn_max_age=60
+        default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}",
+        conn_max_age=0 if ON_VERCEL else 60,
     )
 }
 
@@ -90,6 +93,39 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 MEDIA_URL = "media/"
 MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# WhiteNoise serves admin/static assets straight from packages: no collectstatic
+# step needed on Vercel (same pattern as the main Techive API).
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+}
+WHITENOISE_USE_FINDERS = True
+
+# Cloudflare R2 (S3-compatible) for proctoring recordings. When the four R2_*
+# vars are set, the default storage becomes S3 and chunks upload straight to R2.
+R2_ACCOUNT_ID = os.environ.get("R2_ACCOUNT_ID", "")
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "")
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "")
+R2_BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "")
+R2_PUBLIC_BASE = os.environ.get("R2_PUBLIC_BASE", "").rstrip("/")  # optional custom domain, e.g. https://media.example.com
+USE_R2 = all([R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME])
+if USE_R2:
+    _r2_options = {
+        "access_key": R2_ACCESS_KEY_ID,
+        "secret_key": R2_SECRET_ACCESS_KEY,
+        "bucket_name": R2_BUCKET_NAME,
+        "endpoint_url": f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+        "region_name": "auto",
+        "default_acl": "private",
+        "querystring_auth": True,
+        "file_overwrite": False,
+        "signature_version": "s3v4",
+        "addressing_style": "path",
+    }
+    if R2_PUBLIC_BASE:
+        _r2_options["custom_domain"] = R2_PUBLIC_BASE.removeprefix("https://").removeprefix("http://")
+    STORAGES["default"] = {"BACKEND": "storages.backends.s3.S3Boto3Storage", "OPTIONS": _r2_options}
 
 # CORS / CSRF
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
@@ -118,7 +154,9 @@ JUDGE0_URL = os.environ.get("JUDGE0_URL", "").rstrip("/")
 JUDGE0_AUTH_TOKEN = os.environ.get("JUDGE0_AUTH_TOKEN", "")
 # "sync" runs judging inside the request (dev/tests). "thread" runs it in a
 # background thread. "queue" hands it to django-q2 (run `manage.py qcluster`).
-JUDGE_MODE = os.environ.get("JUDGE_MODE", "thread")
+# On Vercel there are no background threads or workers: judging MUST run inside
+# the request (JUDGE_MODE=sync) against the Judge0 server.
+JUDGE_MODE = "sync" if ON_VERCEL else os.environ.get("JUDGE_MODE", "thread")
 
 Q_CLUSTER = {
     "name": "techive-contests",

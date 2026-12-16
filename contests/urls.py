@@ -23,8 +23,10 @@ urlpatterns = [
     path("contests/<slug:slug>/submissions/<int:sid>/", v.SubmissionDetail.as_view()),
     path("contests/<slug:slug>/leaderboard/", v.LeaderboardView.as_view()),
     path("contests/<slug:slug>/proctor/events/", v.ProctorEventView.as_view()),
+    path("contests/<slug:slug>/proctor/chunks/presign/", v.ProctorChunkPresignView.as_view()),
     path("contests/<slug:slug>/proctor/chunks/", v.RecordingChunkView.as_view()),
     path("staff/contests/<slug:slug>/flags/", v.StaffFlagsView.as_view()),
+    path("staff/contests/<slug:slug>/chunks/<int:cid>/", v.StaffChunkUrlView.as_view()),
     # payments
     path("payments/verify/", v.PaymentVerify.as_view()),
     path("payments/simulate/", v.PaymentSimulate.as_view()),
