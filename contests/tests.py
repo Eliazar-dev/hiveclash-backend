@@ -134,6 +134,32 @@ class ContestFlowTests(APITestCase):
             self.assertEqual(lb["rows"][0]["solved"], 1)
             self.assertEqual(lb["rows"][0]["rank"], 1)
 
+    def test_hidden_test_data_never_leaks(self):
+        secret_in, secret_out = "424242", "HIDDEN_OUTPUT_9X"
+        TestCase.objects.create(problem=self.p1, input_data="424242\n", expected_output="HIDDEN_OUTPUT_9X\n", is_sample=False, order=9)
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            self.register_and_pay("hide@x.ke")
+            self.finish_proctor_setup()
+            sub = self.client.post("/api/contests/test-cup/problems/%d/submit/" % self.p1.id, {"language_id": 71, "source_code": "ok"}, format="json").json()
+            sid = sub["id"]
+        # problems list: samples only, no hidden data
+        probs = self.client.get("/api/contests/test-cup/problems/").content.decode()
+        self.assertNotIn(secret_in, probs)
+        self.assertNotIn(secret_out, probs)
+        # run endpoint: only sample tests are executed
+        run = self.client.post("/api/contests/test-cup/problems/%d/run/" % self.p1.id, {"language_id": 71, "source_code": "ok"}, format="json")
+        self.assertNotIn(secret_in, run.content.decode())
+        self.assertNotIn(secret_out, run.content.decode())
+        # submission detail + list: verdicts ok, but no hidden input/expected/got
+        detail = self.client.get("/api/contests/test-cup/submissions/%d/" % sid).content.decode()
+        self.assertNotIn(secret_in, detail)
+        self.assertNotIn(secret_out, detail)
+        lst = self.client.get("/api/contests/test-cup/submissions/").content.decode()
+        self.assertNotIn(secret_in, lst)
+        self.assertNotIn(secret_out, lst)
+        # sanity: the sample test's expected output IS visible
+        self.assertIn('"expected":"2\\n"', probs)
+
     def test_partial_credit(self):
         # judge says wrong for 'BUG' on all tests (0/4); make a program right on only some inputs
         def flaky(source_code, language_id, stdin, *a, **kw):

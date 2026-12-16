@@ -395,7 +395,7 @@ def judge_submission(submission_id):
         log.exception("judging failed")
         S.objects.filter(id=submission_id).update(status=S.Status.ERROR, verdict="judge_error")
     finally:
-        if settings.JUDGE_MODE == "thread":
+        if settings.JUDGE_MODE in ("thread", "queue"):
             connection.close()
 
 
@@ -433,6 +433,10 @@ class SubmitView(APIView):
         if settings.JUDGE_MODE == "sync":
             judge_submission(sub.id)
             sub.refresh_from_db()
+        elif settings.JUDGE_MODE == "queue":
+            from django_q.tasks import async_task
+
+            async_task("contests.tasks.judge_submission_task", sub.id)
         else:
             threading.Thread(target=judge_submission, args=(sub.id,), daemon=True).start()
         return Response(submission_payload(sub), status=202)

@@ -11,6 +11,15 @@ from django.conf import settings
 log = logging.getLogger(__name__)
 
 PYTHON_LANGUAGE_ID = 71
+JAVASCRIPT_LANGUAGE_ID = 63
+
+# Judge0 language ids that need more than the default 256 MB to start up.
+# OpenJDK reserves a large heap; Node's V8 reserves virtual address space.
+MIN_MEMORY_KB = {62: 1572864, 63: 524288}  # Java, JavaScript
+
+
+def _min_memory_kb(language_id, memory_limit_kb):
+    return max(memory_limit_kb, MIN_MEMORY_KB.get(language_id, 0))
 
 # Judge0 status ids: 3 Accepted (ran fine), 5 Time Limit Exceeded, 6 Compilation Error, 7-12 runtime errors, 13/14 internal.
 TLE, COMPILE_ERROR = 5, 6
@@ -19,18 +28,21 @@ TLE, COMPILE_ERROR = 5, 6
 def _dev_judge(source_code, language_id, stdin, cpu_time_limit):
     """DEBUG-only fallback when no Judge0 server is configured.
 
-    Executes Python submissions in a subprocess so local development and demos
-    behave like a real judge. NEVER enabled in production: there is no sandbox,
-    no memory limit and no isolation beyond a timeout. Only Python is supported.
+    Executes submissions in a subprocess so local development and demos behave
+    like a real judge. NEVER enabled in production: there is no sandbox, no
+    memory limit and no isolation beyond a timeout. Python and JavaScript only.
     """
-    if not settings.DEBUG or language_id != PYTHON_LANGUAGE_ID:
-        return {"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": "No Judge0 server configured (dev judge only runs Python).", "time": None, "memory": None}
+    runners = {PYTHON_LANGUAGE_ID: ("main.py", [sys.executable]), JAVASCRIPT_LANGUAGE_ID: ("main.js", ["node"])}
+    runner = runners.get(language_id)
+    if not settings.DEBUG or runner is None:
+        return {"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": "No Judge0 server configured (dev judge only runs Python and JavaScript).", "time": None, "memory": None}
+    filename, cmd = runner
     with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "main.py"
+        path = Path(td) / filename
         path.write_text(source_code, encoding="utf-8")
         try:
             proc = subprocess.run(
-                [sys.executable, str(path)],
+                [*cmd, str(path)],
                 input=stdin,
                 capture_output=True,
                 text=True,
@@ -54,33 +66,24 @@ def normalize(text):
     return "\n".join(lines)
 
 
-def run_code(source_code, language_id, stdin, cpu_time_limit=2.0, memory_limit_kb=256000):
-    """Run one program on one input. Returns a dict: status_id, stdout, stderr, compile_output, time, memory."""
-    if not settings.JUDGE0_URL:
-        return _dev_judge(source_code, language_id, stdin, cpu_time_limit)
+def _judge0_headers():
     headers = {"Content-Type": "application/json"}
     if settings.JUDGE0_AUTH_TOKEN:
         headers["X-Auth-Token"] = settings.JUDGE0_AUTH_TOKEN
-    body = {
+    return headers
+
+
+def _submission_body(source_code, language_id, stdin, cpu_time_limit, memory_limit_kb):
+    return {
         "source_code": source_code,
         "language_id": language_id,
         "stdin": stdin,
         "cpu_time_limit": cpu_time_limit,
-        "memory_limit": memory_limit_kb,
+        "memory_limit": _min_memory_kb(language_id, memory_limit_kb),
     }
-    try:
-        r = requests.post(
-            f"{settings.JUDGE0_URL}/submissions",
-            params={"base64_encoded": "false", "wait": "true"},
-            json=body,
-            headers=headers,
-            timeout=30,
-        )
-        r.raise_for_status()
-        data = r.json()
-    except Exception as exc:  # network, auth, 4xx/5xx
-        log.exception("Judge0 call failed")
-        return {"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": str(exc), "time": None, "memory": None}
+
+
+def _parse_submission(data):
     status = data.get("status") or {}
     return {
         "status_id": status.get("id", 13),
@@ -93,12 +96,70 @@ def run_code(source_code, language_id, stdin, cpu_time_limit=2.0, memory_limit_k
     }
 
 
+def _judge_error_out(exc):
+    log.exception("Judge0 call failed")
+    return {"status_id": 13, "stdout": "", "stderr": "", "compile_output": "", "message": str(exc), "time": None, "memory": None}
+
+
+def run_code(source_code, language_id, stdin, cpu_time_limit=2.0, memory_limit_kb=256000):
+    """Run one program on one input. Returns a dict: status_id, stdout, stderr, compile_output, time, memory."""
+    if not settings.JUDGE0_URL:
+        return _dev_judge(source_code, language_id, stdin, cpu_time_limit)
+    try:
+        r = requests.post(
+            f"{settings.JUDGE0_URL}/submissions",
+            params={"base64_encoded": "false", "wait": "true"},
+            json=_submission_body(source_code, language_id, stdin, cpu_time_limit, memory_limit_kb),
+            headers=_judge0_headers(),
+            timeout=30,
+        )
+        r.raise_for_status()
+        return _parse_submission(r.json())
+    except Exception as exc:  # network, auth, 4xx/5xx
+        return _judge_error_out(exc)
+
+
+def run_batch(source_code, language_id, stdins, cpu_time_limit, memory_limit_kb):
+    """Run many inputs in ONE Judge0 batch call (wait=true). Returns a list of output dicts, or None on failure."""
+    body = {
+        "submissions": [
+            _submission_body(source_code, language_id, stdin, cpu_time_limit, memory_limit_kb)
+            for stdin in stdins
+        ]
+    }
+    try:
+        r = requests.post(
+            f"{settings.JUDGE0_URL}/submissions/batch",
+            params={"base64_encoded": "false", "wait": "true"},
+            json=body,
+            headers=_judge0_headers(),
+            timeout=30 + 10 * len(stdins),
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list) or len(data) != len(stdins):
+            raise ValueError("unexpected batch response")
+        return [_parse_submission(d) for d in data]
+    except Exception as exc:
+        _judge_error_out(exc)
+        return None
+
+
+def _run_all(source_code, language_id, tests, cpu_time_limit, memory_limit_kb):
+    """Outputs for every test, in order. Uses the Judge0 batch endpoint when configured."""
+    if settings.JUDGE0_URL and tests:
+        outs = run_batch(source_code, language_id, [t.input_data for t in tests], cpu_time_limit, memory_limit_kb)
+        if outs is not None:
+            return outs
+        # fall through to per-test calls if the batch endpoint failed
+    return [run_code(source_code, language_id, t.input_data, cpu_time_limit, memory_limit_kb) for t in tests]
+
+
 def judge_tests(source_code, language_id, tests, cpu_time_limit, memory_limit_kb):
     """Run all tests. Returns (verdict, passed, results). Stops early on a compile error."""
     results, passed = [], 0
     verdict_flags = set()
-    for t in tests:
-        out = run_code(source_code, language_id, t.input_data, cpu_time_limit, memory_limit_kb)
+    for t, out in zip(tests, _run_all(source_code, language_id, tests, cpu_time_limit, memory_limit_kb)):
         sid = out["status_id"]
         if sid == COMPILE_ERROR:
             return "compile_error", 0, [{"ok": False, "error": "compile_error", "detail": (out["compile_output"] or "")[:1500]}]

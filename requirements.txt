@@ -7,3 +7,4 @@ requests>=2.32
 gunicorn>=22.0
 whitenoise>=6.7
 psycopg2-binary>=2.9
+django-q2>=1.6

@@ -10,7 +10,16 @@ python manage.py createsuperuser
 python manage.py seed_demo      # creates "demo-cup" with 2 problems
 python manage.py runserver
 ```
-Tests: `DJANGO_DEBUG=1 python manage.py test contests` (15 tests, judge is mocked).
+Tests: `DJANGO_DEBUG=1 python manage.py test contests` (16 tests, judge is mocked).
+
+## Judging modes (`JUDGE_MODE`)
+- `sync` (dev default): judged inside the request. Simplest for local work.
+- `thread`: judged in a background thread after the 202 response.
+- `queue`: judged by django-q2. Run `python manage.py qcluster` next to `runserver`
+  (uses the Django ORM as broker — no Redis needed). Tune workers with `Q_WORKERS`.
+
+Load test the judging pipeline: `python manage.py load_test --contest demo-cup --count 50`
+(creates throwaway users/submissions and times the queue; needs `JUDGE_MODE=queue` + qcluster).
 
 ## Admin (everything editable)
 Entry fee, prizes 1/2/3, languages, times, freeze minutes, team size, tracks, proctoring on/off, problems, test cases, hints. Admin actions: mark top 5 as pending live verification, verify passed/failed, disqualify.
@@ -26,3 +35,6 @@ Run on a normal server or container host (Render, Railway, a VPS) with gunicorn:
 
 ## Proctoring recordings
 Currently chunks are stored through Django's default file storage (`MAX_CHUNK_BYTES` caps size). For the real event move to S3-compatible storage (see DEVIN_PROMPT.md).
+
+## Dev judge (no Judge0)
+With `JUDGE0_URL` empty and `DJANGO_DEBUG=1`, submissions in Python (id 71) and JavaScript (id 63) are executed locally in a subprocess — fine for demos, NOT a sandbox. All other languages report `judge_error` until Judge0 is configured. When Judge0 is set, all test cases of a submission go in ONE `/submissions/batch` call.

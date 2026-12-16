@@ -36,6 +36,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "corsheaders",
     "rest_framework",
+    "django_q",
     "contests",
 ]
 
@@ -115,7 +116,19 @@ SIMPLE_JWT = {
 # Judge
 JUDGE0_URL = os.environ.get("JUDGE0_URL", "").rstrip("/")
 JUDGE0_AUTH_TOKEN = os.environ.get("JUDGE0_AUTH_TOKEN", "")
-JUDGE_MODE = os.environ.get("JUDGE_MODE", "thread")  # "sync" | "thread"
+# "sync" runs judging inside the request (dev/tests). "thread" runs it in a
+# background thread. "queue" hands it to django-q2 (run `manage.py qcluster`).
+JUDGE_MODE = os.environ.get("JUDGE_MODE", "thread")
+
+Q_CLUSTER = {
+    "name": "techive-contests",
+    "workers": int(os.environ.get("Q_WORKERS", "4")),
+    "timeout": 120,
+    "retry": 120,
+    "queue_limit": 200,
+    "bulk": 10,
+    "orm": "default",  # Django ORM as broker: no Redis needed
+}
 
 # Payments
 PAYSTACK_SECRET_KEY = os.environ.get("PAYSTACK_SECRET_KEY", "")
