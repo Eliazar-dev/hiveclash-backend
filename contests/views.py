@@ -49,16 +49,70 @@ PROCTOR_KINDS = {
     "paste", "multiple_faces", "no_face", "note",
     "session_started", "upload_backlog", "contest_paused", "contest_resumed",
     "fullscreen_change", "window_resize",
+    "stream_stopped", "noise_warning", "noise_baseline",
 }
+
+# Server-created only (never accepted from clients, but whitelisted for clarity):
+# stream_restored, auto_disqualified.
 
 # How stale the proctoring heartbeat may get before submissions are refused.
 PROCTOR_STALE_SECONDS = 60
+# A heartbeat gap beyond this during a running contest also disqualifies
+# (streams may be fine but the client is gone — treat as abandoned entry).
+PROCTOR_LOST_SECONDS = 90
 
 
-def touch_proctor_activity(reg):
-    """Any sign of life from the proctoring client (event, chunk, heartbeat)."""
-    reg.proctor_heartbeat_at = timezone.now()
-    reg.save(update_fields=["proctor_heartbeat_at"])
+def touch_proctor_activity(reg, restore=True):
+    """Any sign of life from the proctoring client (event, chunk, heartbeat).
+    Only explicit resume signals (setup_ok) should clear a pending stream
+    stop — queued chunk uploads and stray events must not fake a restore."""
+    now = timezone.now()
+    if restore:
+        restore_stream_if_needed(reg, now)
+    reg.proctor_heartbeat_at = now
+    reg.save(update_fields=["proctor_heartbeat_at", "stream_stopped_at"])
+
+
+def restore_stream_if_needed(reg, now=None):
+    """Clear stream_stopped_at on sign of life; log stream_restored with duration."""
+    now = now or timezone.now()
+    if reg.stream_stopped_at is None:
+        return
+    paused = (now - reg.stream_stopped_at).total_seconds()
+    reg.stream_stopped_at = None
+    reg.save(update_fields=["stream_stopped_at"])
+    ProctorEvent.objects.create(
+        registration=reg, kind="stream_restored",
+        detail={"paused_seconds": round(paused, 1)},
+    )
+
+
+def auto_disqualify(reg, reason, kind="auto_disqualified"):
+    reg.disqualified = True
+    reg.disqualified_reason = reason[:240]
+    reg.save(update_fields=["disqualified", "disqualified_reason"])
+    ProctorEvent.objects.create(registration=reg, kind=kind, detail={"reason": reason})
+
+
+def enforce_proctor_rules(reg, contest=None):
+    """Lazy auto-DQ check (Vercel has no background threads). Called on the
+    student's requests and by the scheduled sweep. Returns True if it DQ'd."""
+    contest = contest or reg.contest
+    if reg.disqualified or not contest.auto_dq_on_stream_stop:
+        return False
+    if contest.phase() != "running" or reg.track != Registration.Track.FULL:
+        return False
+    if reg.payment_status not in (Registration.Pay.PAID, Registration.Pay.WAIVED):
+        return False
+    now = timezone.now()
+    grace = contest.stream_stop_grace_seconds
+    if reg.stream_stopped_at is not None and (now - reg.stream_stopped_at).total_seconds() > grace:
+        auto_disqualify(reg, f"Screen/camera/microphone sharing stopped for more than {grace} seconds")
+        return True
+    if reg.proctor_heartbeat_at is not None and (now - reg.proctor_heartbeat_at).total_seconds() > PROCTOR_LOST_SECONDS:
+        auto_disqualify(reg, "No sign of life from the proctoring client for over 90 seconds")
+        return True
+    return False
 
 
 def proctor_paused(reg, contest):
@@ -67,6 +121,8 @@ def proctor_paused(reg, contest):
         return False
     if contest.phase() != "running":
         return False
+    if enforce_proctor_rules(reg, contest):
+        return True  # just DQ'd; require_competing will refuse anyway
     last = reg.proctor_heartbeat_at
     if last is None:
         return True
@@ -110,6 +166,8 @@ def reg_payload(reg):
         "proctor_setup_ok": bool(reg.proctor_setup_ok_at),
         "verification_status": reg.verification_status,
         "disqualified": reg.disqualified,
+        "disqualified_reason": reg.disqualified_reason,
+        "appeal_note": reg.appeal_note,
         "team": team_payload(reg.team),
     }
 
@@ -135,6 +193,13 @@ def contest_payload(contest, user=None, full=False):
         "languages": contest.allowed_languages,
         "freeze_minutes": contest.freeze_minutes,
         "results_released": contest.results_released,
+        "proctor_rules": {
+            "auto_dq_on_stream_stop": contest.auto_dq_on_stream_stop,
+            "stream_stop_grace_seconds": contest.stream_stop_grace_seconds,
+            "noise_detection": contest.noise_detection,
+            "noise_warnings_before_action": contest.noise_warnings_before_action,
+            "noise_sensitivity": contest.noise_sensitivity,
+        },
         "participants": contest.registrations.exclude(payment_status=Registration.Pay.PENDING).count(),
         "server_time": now,
     }
@@ -561,6 +626,23 @@ class CertificateImage(APIView):
         return FileResponse(f, content_type="image/png")
 
 
+class ContestAppealView(APIView):
+    """A disqualified student can leave an appeal note for staff."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg:
+            return err("Not registered.", "not_registered", 404)
+        note = (request.data.get("note") or "").strip()[:2000]
+        if not note:
+            return err("Write your appeal first.", "empty")
+        reg.appeal_note = note
+        reg.save(update_fields=["appeal_note"])
+        return Response({"ok": True})
+
+
 class PaymentVerify(APIView):
     """Frontend calls this after redirect from Paystack. The webhook is the main confirmation."""
     permission_classes = [IsAuthenticated]
@@ -818,10 +900,46 @@ class ProctorEventView(APIView):
             reg.proctor_setup_ok_at = timezone.now()
             reg.proctor_heartbeat_at = timezone.now()
             reg.save(update_fields=["proctor_setup_ok_at", "proctor_heartbeat_at"])
+            restore_stream_if_needed(reg)
+        elif kind == "stream_stopped":
+            # A stream ended: start the server-side grace clock. Do NOT touch
+            # activity here — that would instantly count as a restore.
+            if reg.stream_stopped_at is None:
+                reg.stream_stopped_at = timezone.now()
+                reg.save(update_fields=["stream_stopped_at"])
+        elif kind == "noise_warning":
+            touch_proctor_activity(reg, restore=False)
+            _handle_noise_warning(reg, contest, detail)
+        elif kind == "noise_baseline":
+            try:
+                reg.noise_baseline_db = float(detail.get("db"))
+                reg.save(update_fields=["noise_baseline_db"])
+            except (TypeError, ValueError):
+                pass
+            touch_proctor_activity(reg, restore=False)
         else:
-            touch_proctor_activity(reg)
+            touch_proctor_activity(reg, restore=False)
         ProctorEvent.objects.create(registration=reg, kind=kind, detail=detail, client_time=client_time)
+        enforce_proctor_rules(reg, contest)
         return Response({"ok": True}, status=201)
+
+
+def _handle_noise_warning(reg, contest, detail):
+    """Count loud-noise warnings for solo full-track entries only.
+    Team entries are exempt (teammates talk). Loudness alone never auto-DQs
+    unless the contest explicitly sets warn_flag_and_dq — staff review decides."""
+    if contest.noise_detection == "off":
+        return
+    if reg.track != Registration.Track.FULL or reg.team_id is not None:
+        return
+    reg.noise_warning_count += 1
+    update = ["noise_warning_count"]
+    if reg.noise_warning_count >= contest.noise_warnings_before_action and not reg.noise_flagged:
+        reg.noise_flagged = True
+        update.append("noise_flagged")
+    reg.save(update_fields=update)
+    if reg.noise_flagged and contest.noise_detection == "warn_flag_and_dq":
+        auto_disqualify(reg, "Repeated loud-noise warnings during the contest")
 
 
 class ProctorHeartbeatView(APIView):
@@ -837,7 +955,8 @@ class ProctorHeartbeatView(APIView):
         if not reg or not reg.can_compete:
             return err("Not registered or not paid.", "not_registered", 403)
         if reg.track == Registration.Track.FULL:
-            touch_proctor_activity(reg)
+            touch_proctor_activity(reg, restore=False)
+            enforce_proctor_rules(reg, contest)
         return Response({"ok": True})
 
 
@@ -875,7 +994,7 @@ class ProctorChunkPresignView(APIView):
         if kind not in ("screen", "camera") or content_type not in ("video/webm", "video/mp4"):
             return err("kind and a supported content_type required.", "invalid")
         session = str(request.data.get("session") or "")[:40]
-        touch_proctor_activity(reg)
+        touch_proctor_activity(reg, restore=False)
         key = storage.chunk_key(contest.slug, reg.uid, kind, seq, session=session)
         return Response({
             "upload_url": storage.presign_put(key, content_type),
@@ -908,7 +1027,8 @@ class RecordingChunkView(APIView):
             duration_ms = int(request.data.get("duration_ms"))
         except (TypeError, ValueError):
             duration_ms = None
-        touch_proctor_activity(reg)
+        touch_proctor_activity(reg, restore=False)
+        enforce_proctor_rules(reg, contest)
 
         key = request.data.get("key")
         if key:

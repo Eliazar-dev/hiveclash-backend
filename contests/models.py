@@ -59,6 +59,15 @@ class Contest(models.Model):
     allow_lite_track = models.BooleanField(default=True, help_text="Phone/lite track: can compete but is not prize eligible.")
     wrong_attempt_penalty = models.PositiveIntegerField(default=0, help_text="Points removed from a problem per wrong submission after the first. 0 = none.")
 
+    # Proctoring enforcement rules (editable per contest)
+    auto_dq_on_stream_stop = models.BooleanField(default=True, help_text="Disqualify a full-track entry if screen/camera/mic stays off past the grace period.")
+    stream_stop_grace_seconds = models.PositiveIntegerField(default=30, help_text="Seconds a student has to restore sharing before auto-disqualification.")
+    NOISE_CHOICES = [("off", "Off"), ("warn_and_flag", "Warn and flag"), ("warn_flag_and_dq", "Warn, flag and disqualify")]
+    noise_detection = models.CharField(max_length=20, choices=NOISE_CHOICES, default="warn_and_flag", help_text="Loudness alone cannot prove cheating — staff review decides.")
+    noise_warnings_before_action = models.PositiveIntegerField(default=3, help_text="Noise warnings before the entry is flagged (and DQ'd if the mode says so).")
+    NOISE_SENS = [("low", "Low (+20 dB)"), ("medium", "Medium (+15 dB)"), ("high", "High (+10 dB)")]
+    noise_sensitivity = models.CharField(max_length=8, choices=NOISE_SENS, default="medium")
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -168,6 +177,11 @@ class Registration(models.Model):
     rules_accepted_at = models.DateTimeField(null=True, blank=True)
     proctor_setup_ok_at = models.DateTimeField(null=True, blank=True)
     proctor_heartbeat_at = models.DateTimeField(null=True, blank=True, help_text="Last sign of life from the proctoring client; submissions are refused if stale.")
+    stream_stopped_at = models.DateTimeField(null=True, blank=True, help_text="When screen/camera/mic last ended; cleared on restore. Drives auto-DQ.")
+    noise_baseline_db = models.FloatField(null=True, blank=True, help_text="Room-tone calibration captured during setup.")
+    noise_warning_count = models.PositiveIntegerField(default=0)
+    noise_flagged = models.BooleanField(default=False, help_text="Too many loud-noise warnings; shown to reviewers.")
+    appeal_note = models.TextField(blank=True, help_text="Student's appeal after an auto-disqualification; shown to staff.")
 
     verification_status = models.CharField(max_length=14, choices=Verify.choices, default=Verify.NOT_REQUIRED)
     verification_notes = models.TextField(blank=True)

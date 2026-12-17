@@ -20,6 +20,7 @@ urlpatterns = [
     path("contests/<slug:slug>/register/", v.ContestRegisterView.as_view()),
     path("contests/<slug:slug>/pay/", v.ContestPayView.as_view()),
     path("contests/<slug:slug>/me/", v.ContestMe.as_view()),
+    path("contests/<slug:slug>/appeal/", v.ContestAppealView.as_view()),
     path("track/", v.TrackVisit.as_view()),
     path("certificates/<uuid:code>/", v.CertificateVerify.as_view()),
     path("certificates/<uuid:code>/image/", v.CertificateImage.as_view()),

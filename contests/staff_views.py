@@ -74,6 +74,11 @@ def contest_admin_payload(c):
         "require_proctoring": c.require_proctoring,
         "allow_lite_track": c.allow_lite_track,
         "wrong_attempt_penalty": c.wrong_attempt_penalty,
+        "auto_dq_on_stream_stop": c.auto_dq_on_stream_stop,
+        "stream_stop_grace_seconds": c.stream_stop_grace_seconds,
+        "noise_detection": c.noise_detection,
+        "noise_warnings_before_action": c.noise_warnings_before_action,
+        "noise_sensitivity": c.noise_sensitivity,
         "phase": c.phase(),
         "registrations": c.registrations.count(),
         "problems": c.problems.count(),
@@ -117,6 +122,10 @@ def reg_admin_payload(r):
         "proctor_consent": bool(r.proctor_consent_at),
         "rules_accepted": bool(r.rules_accepted_at),
         "proctor_setup_ok": bool(r.proctor_setup_ok_at),
+        "noise_flagged": r.noise_flagged,
+        "noise_warning_count": r.noise_warning_count,
+        "stream_stopped_at": r.stream_stopped_at.isoformat() if r.stream_stopped_at else None,
+        "appeal_note": r.appeal_note,
         "team": {"id": r.team_id, "name": r.team.name} if r.team else None,
         "chunks": r.chunks.count(),
         "created_at": r.created_at.isoformat(),
@@ -221,6 +230,11 @@ class StaffContests(APIView):
             require_proctoring=d.get("require_proctoring", True),
             allow_lite_track=d.get("allow_lite_track", True),
             wrong_attempt_penalty=int(d.get("wrong_attempt_penalty", 0)),
+            auto_dq_on_stream_stop=d.get("auto_dq_on_stream_stop", True),
+            stream_stop_grace_seconds=int(d.get("stream_stop_grace_seconds", 30)),
+            noise_detection=d.get("noise_detection", "warn_and_flag"),
+            noise_warnings_before_action=int(d.get("noise_warnings_before_action", 3)),
+            noise_sensitivity=d.get("noise_sensitivity", "medium"),
         )
         return Response(contest_admin_payload(c), status=201)
 
@@ -250,9 +264,15 @@ class StaffContestDetail(APIView):
         for k in ("freeze_minutes", "max_team_size", "max_participants", "wrong_attempt_penalty"):
             if k in d:
                 fields[k] = int(d[k])
-        for k in ("allow_teams", "allow_lite_track", "require_proctoring", "results_released"):
+        for k in ("allow_teams", "allow_lite_track", "require_proctoring", "results_released", "auto_dq_on_stream_stop"):
             if k in d:
                 fields[k] = bool(d[k])
+        for k in ("stream_stop_grace_seconds", "noise_warnings_before_action"):
+            if k in d:
+                fields[k] = int(d[k])
+        for k in ("noise_detection", "noise_sensitivity"):
+            if k in d and d[k] in dict(Contest.NOISE_CHOICES if k == "noise_detection" else Contest.NOISE_SENS):
+                fields[k] = d[k]
         if "entry_fee_kes" in d:
             fields["entry_fee_kes"] = d["entry_fee_kes"]
         if "allowed_languages" in d and isinstance(d["allowed_languages"], list):
@@ -363,7 +383,12 @@ class StaffRegistrationAction(APIView):
         if "verification_notes" in d:
             reg.verification_notes = d["verification_notes"]
         if "disqualified" in d:
+            # Reversing an auto-DQ requires a note explaining why.
+            if not d["disqualified"] and reg.disqualified and not (d.get("note") or "").strip():
+                return err("A note is required to reverse a disqualification.", "note_required")
             reg.disqualified = bool(d["disqualified"])
+            if d.get("note"):
+                reg.verification_notes = (reg.verification_notes + "\n" if reg.verification_notes else "") + f"[{timezone.now():%Y-%m-%d %H:%M}] {d['note']}"
         if "disqualified_reason" in d:
             reg.disqualified_reason = d["disqualified_reason"]
         if "payment_status" in d and d["payment_status"] in dict(Registration.Pay.choices):
@@ -559,6 +584,7 @@ class StaffFinalists(APIView):
 FLAG_KINDS = {
     "wrong_surface", "screen_stopped", "camera_stopped", "mic_stopped",
     "tab_hidden", "paste", "multiple_faces", "no_face", "upload_backlog",
+    "noise_warning", "auto_disqualified",
 }
 PAUSE_KINDS = {"contest_paused", "contest_resumed"}
 
@@ -649,6 +675,9 @@ class StaffContestReview(APIView):
                 "paused_seconds": paused_seconds(reg),
                 "flag_count": nflags,
                 "flag_kinds": flag_detail,
+                "noise_flagged": reg.noise_flagged,
+                "noise_warning_count": reg.noise_warning_count,
+                "appeal_note": reg.appeal_note,
                 "chunks": reg.chunks.count(),
                 "verification_status": reg.verification_status,
                 "disqualified": reg.disqualified,
@@ -712,6 +741,11 @@ class StaffRegistrationReview(APIView):
             "paused_seconds": paused_seconds(reg),
             "flag_count": nflags,
             "flag_kinds": flag_detail,
+            "noise_flagged": reg.noise_flagged,
+            "noise_warning_count": reg.noise_warning_count,
+            "noise_baseline_db": reg.noise_baseline_db,
+            "stream_stopped_at": reg.stream_stopped_at.isoformat() if reg.stream_stopped_at else None,
+            "appeal_note": reg.appeal_note,
             "chunks": chunks,
             "events": events,
             "submissions": subs,

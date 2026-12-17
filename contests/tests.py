@@ -650,3 +650,184 @@ class ReviewApiTests(APITestCase):
         call_command("delete_old_recordings", "--days", "30", stdout=out)
         self.assertEqual(RecordingChunk.objects.count(), 1)
         self.assertIn("Deleted 1/1", out.getvalue())
+
+
+@override_settings(JUDGE_MODE="sync", DEBUG=True, PAYSTACK_SECRET_KEY="", PAYSTACK_CALLBACK_URL="https://x.test/done")
+class AutoDQTests(APITestCase):
+    """Stream-stop grace period, heartbeat-lost DQ, noise warnings, appeals."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        now = timezone.now()
+        self.contest = Contest.objects.create(
+            title="DQ Cup", slug="dq-cup", status="published",
+            registration_closes_at=now + timedelta(hours=1),
+            starts_at=now - timedelta(minutes=30), ends_at=now + timedelta(hours=2),
+            entry_fee_kes=Decimal("0"), stream_stop_grace_seconds=30,
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P", statement="s", points=10, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="1\n", is_sample=True, order=1)
+        self.user = User.objects.create_user("dq@x.ke", "dq@x.ke", "S3cure-pass-42")
+        self.reg = Registration.objects.create(
+            contest=self.contest, user=self.user, track="full",
+            payment_status="waived", amount_kes=0,
+            proctor_consent_at=now, rules_accepted_at=now, proctor_setup_ok_at=now,
+            proctor_heartbeat_at=now,
+        )
+        self.client.force_authenticate(self.user)
+
+    def event(self, kind, detail=None):
+        return self.client.post("/api/contests/dq-cup/proctor/events/", {"kind": kind, "detail": detail or {}}, format="json")
+
+    def submit(self):
+        return self.client.post(
+            f"/api/contests/dq-cup/problems/{self.problem.id}/submit/",
+            {"language_id": 71, "source_code": "print(1)"}, format="json")
+
+    def test_stream_stop_within_grace_does_not_dq(self):
+        self.assertEqual(self.event("stream_stopped").status_code, 201)
+        self.reg.refresh_from_db()
+        self.assertIsNotNone(self.reg.stream_stopped_at)
+        # still inside grace: submissions allowed (heartbeat fresh)
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            self.assertEqual(self.submit().status_code, 202)
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.disqualified)
+
+    def test_stream_stop_past_grace_auto_dqs(self):
+        from .models import ProctorEvent
+        self.event("stream_stopped")
+        Registration.objects.filter(pk=self.reg.pk).update(
+            stream_stopped_at=timezone.now() - timedelta(seconds=31))
+        r = self.submit()
+        self.assertEqual(r.status_code, 403)
+        self.reg.refresh_from_db()
+        self.assertTrue(self.reg.disqualified)
+        self.assertIn("30 seconds", self.reg.disqualified_reason)
+        self.assertTrue(ProctorEvent.objects.filter(registration=self.reg, kind="auto_disqualified").exists())
+        # further requests are refused as disqualified
+        r2 = self.submit()
+        self.assertEqual(r2.json()["code"], "disqualified")
+
+    def test_restore_in_time_clears_stop(self):
+        from .models import ProctorEvent
+        self.event("stream_stopped")
+        # student re-shares via /setup: setup_ok is the only restore signal —
+        # heartbeats and queued chunk uploads must NOT clear the grace clock
+        self.event("setup_ok", {"display_surface": "monitor", "camera": True, "microphone": True})
+        self.reg.refresh_from_db()
+        self.assertIsNone(self.reg.stream_stopped_at)
+        self.assertTrue(ProctorEvent.objects.filter(registration=self.reg, kind="stream_restored").exists())
+        # even long after, no DQ because the stop was resolved
+        Registration.objects.filter(pk=self.reg.pk).update(
+            proctor_heartbeat_at=timezone.now() - timedelta(seconds=40))
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            self.assertEqual(self.submit().status_code, 202)
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.disqualified)
+
+    def test_heartbeat_does_not_fake_a_restore(self):
+        # queued uploads/heartbeats keep flowing after a stream stop; only an
+        # explicit setup_ok may clear stream_stopped_at
+        self.event("stream_stopped")
+        self.client.post("/api/contests/dq-cup/proctor/heartbeat/", {}, format="json")
+        self.reg.refresh_from_db()
+        self.assertIsNotNone(self.reg.stream_stopped_at)
+
+    def test_heartbeat_gap_90s_dqs_but_70s_only_locks(self):
+        Registration.objects.filter(pk=self.reg.pk).update(
+            proctor_heartbeat_at=timezone.now() - timedelta(seconds=70))
+        r = self.submit()
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["code"], "proctor_paused")
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.disqualified)  # gap alone under 90s: lock, not DQ
+
+        Registration.objects.filter(pk=self.reg.pk).update(
+            proctor_heartbeat_at=timezone.now() - timedelta(seconds=91))
+        self.submit()
+        self.reg.refresh_from_db()
+        self.assertTrue(self.reg.disqualified)
+
+    def test_auto_dq_can_be_disabled_per_contest(self):
+        Contest.objects.filter(pk=self.contest.pk).update(auto_dq_on_stream_stop=False)
+        self.event("stream_stopped")
+        Registration.objects.filter(pk=self.reg.pk).update(
+            stream_stopped_at=timezone.now() - timedelta(seconds=120))
+        self.submit()
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.disqualified)
+
+    def test_scheduled_command_disqualifies(self):
+        from io import StringIO
+        from django.core.management import call_command
+        self.event("stream_stopped")
+        Registration.objects.filter(pk=self.reg.pk).update(
+            stream_stopped_at=timezone.now() - timedelta(seconds=60))
+        call_command("enforce_proctor_rules", stdout=StringIO())
+        self.reg.refresh_from_db()
+        self.assertTrue(self.reg.disqualified)
+
+    def test_noise_warnings_flag_solo_entry(self):
+        self.contest.noise_warnings_before_action = 2
+        self.contest.save()
+        for _ in range(2):
+            r = self.event("noise_warning", {"level_db": -30, "duration_ms": 3500})
+            self.assertEqual(r.status_code, 201)
+        self.reg.refresh_from_db()
+        self.assertEqual(self.reg.noise_warning_count, 2)
+        self.assertTrue(self.reg.noise_flagged)
+        self.assertFalse(self.reg.disqualified)  # warn_and_flag default: flag only
+
+    def test_noise_warn_flag_and_dq_mode(self):
+        self.contest.noise_detection = "warn_flag_and_dq"
+        self.contest.noise_warnings_before_action = 1
+        self.contest.save()
+        self.event("noise_warning", {"level_db": -20})
+        self.reg.refresh_from_db()
+        self.assertTrue(self.reg.noise_flagged)
+        self.assertTrue(self.reg.disqualified)
+
+    def test_team_entries_exempt_from_noise(self):
+        from .models import Team
+        team = Team.objects.create(contest=self.contest, name="T", captain=self.user)
+        self.reg.team = team
+        self.reg.save()
+        for _ in range(5):
+            self.event("noise_warning", {"level_db": -10})
+        self.reg.refresh_from_db()
+        self.assertEqual(self.reg.noise_warning_count, 0)
+        self.assertFalse(self.reg.noise_flagged)
+
+    def test_noise_off_ignores_warnings(self):
+        self.contest.noise_detection = "off"
+        self.contest.save()
+        self.event("noise_warning", {"level_db": -5})
+        self.reg.refresh_from_db()
+        self.assertEqual(self.reg.noise_warning_count, 0)
+
+    def test_appeal_note_stored(self):
+        self.reg.disqualified = True
+        self.reg.disqualified_reason = "auto"
+        self.reg.save()
+        r = self.client.post("/api/contests/dq-cup/appeal/", {"note": "My webcam cable came loose, it was an accident."}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.reg.refresh_from_db()
+        self.assertIn("webcam", self.reg.appeal_note)
+
+    def test_staff_reversal_requires_note(self):
+        staff = User.objects.create_user("boss4@x.ke", "boss4@x.ke", "S3cure-pass-42", is_staff=True)
+        self.reg.disqualified = True
+        self.reg.disqualified_reason = "auto"
+        self.reg.save()
+        uid = str(self.reg.uid)
+        self.client.force_authenticate(staff)
+        r = self.client.patch(f"/api/staff/registrations/{uid}/", {"disqualified": False}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(r.json()["code"], "note_required")
+        r = self.client.patch(f"/api/staff/registrations/{uid}/", {"disqualified": False, "note": "Verified on call — accidental stop."}, format="json")
+        self.assertEqual(r.status_code, 200)
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.disqualified)
+        self.assertIn("Verified on call", self.reg.verification_notes)
