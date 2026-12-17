@@ -101,6 +101,7 @@ def contest_payload(contest, user=None, full=False):
         "starts_at": contest.starts_at,
         "ends_at": contest.ends_at,
         "registration_closes_at": contest.registration_closes_at,
+        "registration_opens_at": contest.registration_opens_at,
         "registration_open": contest.registration_open(now),
         "entry_fee_kes": str(contest.entry_fee_kes),
         "prizes": {"first": contest.prize_1, "second": contest.prize_2, "third": contest.prize_3},
