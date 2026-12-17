@@ -809,7 +809,9 @@ class RunSamplesView(APIView):
 
     def post(self, request, slug, pid):
         contest = get_contest(request, slug)
-        require_competing(request, contest)
+        reg = require_competing(request, contest)
+        if proctor_paused(reg, contest):
+            return err("Proctoring paused — restore screen sharing to continue.", "proctor_paused", 403)
         problem = get_object_or_404(Problem, id=pid, contest=contest)
         try:
             language_id = int(request.data.get("language_id"))
@@ -853,6 +855,8 @@ class HintUnlockView(APIView):
     def post(self, request, slug, pid, hid):
         contest = get_contest(request, slug)
         reg = require_competing(request, contest)
+        if proctor_paused(reg, contest):
+            return err("Proctoring paused — restore screen sharing to continue.", "proctor_paused", 403)
         hint = get_object_or_404(Hint, id=hid, problem_id=pid, problem__contest=contest)
         HintUnlock.objects.get_or_create(registration=reg, hint=hint)
         return Response({"id": hint.id, "text": hint.text, "cost_points": hint.cost_points})
