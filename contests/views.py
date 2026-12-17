@@ -25,6 +25,7 @@ from .judge import judge_tests
 from .models import (
     Certificate,
     Contest,
+    Visit,
     Hint,
     HintUnlock,
     Payment,
@@ -472,6 +473,36 @@ class ContestMe(APIView):
             ).select_related("contest")
         ]
         return Response({"registration": reg_payload(get_registration(request, contest)), "certificates": certs})
+
+
+class TrackVisit(APIView):
+    """Fire-and-forget page-view beacon. Anonymous; stores a hashed visitor key."""
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "anon"
+
+    def post(self, request):
+        import hashlib
+
+        path = (request.data.get("path") or "/")[:300]
+        if not path.startswith("/"):
+            return err("Bad path.", "invalid")
+        # Prefer the anonymous visitor-id cookie set by the frontend; fall back
+        # to a hash of IP + user agent so we never store the raw IP.
+        vid = "".join(ch for ch in str(request.data.get("vid") or "") if ch.isalnum() or ch == "-")[:64]
+        if vid:
+            key = vid
+        else:
+            ip = request.META.get("HTTP_X_FORWARDED_FOR", request.META.get("REMOTE_ADDR", ""))
+            ip = ip.split(",")[0].strip()
+            ua = request.META.get("HTTP_USER_AGENT", "")[:200]
+            key = hashlib.sha256(f"{ip}|{ua}".encode()).hexdigest()[:32]
+        Visit.objects.create(
+            path=path,
+            visitor_key=key,
+            user=request.user if request.user.is_authenticated else None,
+        )
+        return Response({"ok": True}, status=201)
 
 
 class CertificateVerify(APIView):

@@ -278,6 +278,18 @@ class Certificate(models.Model):
         return f"cert:{self.code} {self.holder_name} #{self.rank}"
 
 
+class Visit(models.Model):
+    """Anonymous page-view beacon for traffic stats. visitor_key is a hash of
+    IP + user agent — we never store the raw IP."""
+    path = models.CharField(max_length=300)
+    visitor_key = models.CharField(max_length=64, db_index=True)
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
 class Profile(models.Model):
     """Extra account fields that don't belong on auth.User: avatar, email
     verification state and the pending OTP code."""

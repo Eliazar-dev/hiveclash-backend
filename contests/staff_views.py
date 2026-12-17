@@ -17,6 +17,7 @@ from .certificates import certificate_payload, issue_certificates
 from .models import (
     Certificate,
     Contest,
+    Visit,
     Hint,
     Payment,
     Problem,
@@ -175,6 +176,9 @@ class StaffStats(APIView):
             "verifications_pending": regs.filter(verification_status=Registration.Verify.PENDING).count(),
             "submissions_total": Submission.objects.count(),
             "revenue_kes": str(regs.filter(payment_status=Registration.Pay.PAID).aggregate(t=Sum("amount_kes"))["t"] or 0),
+            "visits_30d": Visit.objects.filter(created_at__gte=now - timezone.timedelta(days=30)).count(),
+            "unique_visitors_30d": Visit.objects.filter(created_at__gte=now - timezone.timedelta(days=30)).values("visitor_key").distinct().count(),
+            "visits_today": Visit.objects.filter(created_at__gte=now.replace(hour=0, minute=0, second=0, microsecond=0)).count(),
         })
 
 
@@ -544,3 +548,16 @@ class StaffFinalists(APIView):
                 ],
             })
         return Response({"rows": out})
+
+
+class StaffVisits(APIView):
+    """Recent page views for the admin dashboard."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = Visit.objects.select_related("user").order_by("-created_at")[:300]
+        return Response([{
+            "path": v.path,
+            "user": v.user.email if v.user else None,
+            "created_at": v.created_at.isoformat(),
+        } for v in qs])
