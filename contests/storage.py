@@ -25,8 +25,9 @@ def client():
     return _client
 
 
-def chunk_key(contest_slug, registration_uid, kind, seq, ext="webm"):
-    return f"proctor/{contest_slug}/{registration_uid}/{kind}/{seq}.{ext}"
+def chunk_key(contest_slug, registration_uid, kind, seq, ext="webm", session=""):
+    base = f"proctor/{contest_slug}/{registration_uid}/{kind}"
+    return f"{base}/{session}/{seq}.{ext}" if session else f"{base}/{seq}.{ext}"
 
 
 def presign_put(key, content_type, expires=300):

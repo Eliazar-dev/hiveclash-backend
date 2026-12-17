@@ -3,6 +3,7 @@ Django admin: contests, problems/test cases/hints, registrations, payments,
 submissions, users, teams, and review flags."""
 import json
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Count, Sum
@@ -13,10 +14,13 @@ from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from . import storage
 from .certificates import certificate_payload, issue_certificates
 from .models import (
     Certificate,
     Contest,
+    ProctorEvent,
+    StaffRecordingView,
     Visit,
     Hint,
     Payment,
@@ -375,7 +379,8 @@ class StaffRegistrationChunks(APIView):
     def get(self, request, uid):
         reg = get_object_or_404(Registration.objects.select_related("user", "contest"), uid=uid)
         return Response([{
-            "id": c.id, "kind": c.kind, "seq": c.seq,
+            "id": c.id, "kind": c.kind, "session": c.session, "seq": c.seq,
+            "duration_ms": c.duration_ms,
             "size_bytes": c.size_bytes, "created_at": c.created_at.isoformat(),
         } for c in reg.chunks.all()])
 
@@ -548,6 +553,169 @@ class StaffFinalists(APIView):
                 ],
             })
         return Response({"rows": out})
+
+
+# ---------- proctoring review ----------
+FLAG_KINDS = {
+    "wrong_surface", "screen_stopped", "camera_stopped", "mic_stopped",
+    "tab_hidden", "paste", "multiple_faces", "no_face", "upload_backlog",
+}
+PAUSE_KINDS = {"contest_paused", "contest_resumed"}
+
+
+def paused_seconds(reg):
+    """Total time the contest was locked, from contest_paused/resumed event pairs."""
+    total = 0.0
+    open_at = None
+    for ev in reg.proctor_events.filter(kind__in=PAUSE_KINDS).order_by("created_at"):
+        if ev.kind == "contest_paused" and open_at is None:
+            open_at = ev.created_at
+        elif ev.kind == "contest_resumed" and open_at is not None:
+            total += (ev.created_at - open_at).total_seconds()
+            open_at = None
+    # an unclosed pause runs until the contest ended or now
+    if open_at is not None:
+        end = reg.contest.ends_at if reg.contest.ends_at > open_at else open_at
+        total += max(0.0, (end - open_at).total_seconds())
+    return round(total)
+
+
+def flag_counts(reg):
+    counts = dict(reg.proctor_events.filter(kind__in=FLAG_KINDS).values_list("kind").annotate(n=Count("id")))
+    return sum(counts.values()), counts
+
+
+def chunk_url(chunk):
+    """Short-lived playback URL for one chunk (signed GET on R2, local URL otherwise)."""
+    name = chunk.file.name
+    if settings.USE_R2:
+        return storage.presign_get(name, expires=3600)
+    try:
+        return chunk.file.url
+    except Exception:
+        return ""
+
+
+def review_timeline(reg):
+    """t0 = wall-clock start of the recording timeline (first chunk's start)."""
+    first = reg.chunks.order_by("created_at").first()
+    if not first:
+        return reg.proctor_setup_ok_at or reg.created_at
+    start = first.created_at - timezone.timedelta(milliseconds=first.duration_ms or 60000)
+    return min(start, reg.proctor_setup_ok_at or start)
+
+
+def ms_between(later, earlier):
+    return max(0, int((later - earlier).total_seconds() * 1000))
+
+
+class StaffContestReview(APIView):
+    """Review list: registrations sorted by leaderboard rank with proctoring stats.
+    GET /api/staff/contests/<slug>/review/?top=20&flagged=1"""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        top = min(int(request.query_params.get("top", 0) or 0), 200)
+        flagged_only = request.query_params.get("flagged") == "1"
+
+        rows = build_leaderboard(contest, include_reg_ids=True)
+        rank_of = {}
+        score_of = {}
+        for row in rows:
+            for rid in row.pop("_reg_ids", []):
+                rank_of[rid] = row["rank"]
+                score_of[rid] = row.get("total", 0)
+
+        regs = list(
+            contest.registrations.select_related("user", "team")
+            .prefetch_related("proctor_events")
+            .order_by("-created_at")[:500]
+        )
+        out = []
+        for reg in regs:
+            nflags, flag_detail = flag_counts(reg)
+            if flagged_only and nflags == 0:
+                continue
+            out.append({
+                "uid": str(reg.uid),
+                "user": reg.user.email,
+                "full_name": reg.user.get_full_name() or "",
+                "track": reg.track,
+                "team": reg.team.name if reg.team else None,
+                "rank": rank_of.get(reg.id),
+                "score": score_of.get(reg.id, 0),
+                "payment_status": reg.payment_status,
+                "paused_seconds": paused_seconds(reg),
+                "flag_count": nflags,
+                "flag_kinds": flag_detail,
+                "chunks": reg.chunks.count(),
+                "verification_status": reg.verification_status,
+                "disqualified": reg.disqualified,
+                "created_at": reg.created_at.isoformat(),
+            })
+        # leaderboard order first (ranked), unranked at the end
+        out.sort(key=lambda r: (r["rank"] is None, r["rank"] or 0))
+        if top:
+            out = out[:top]
+        return Response({"rows": out, "total": len(regs)})
+
+
+class StaffRegistrationReview(APIView):
+    """Everything a reviewer needs for one entry: synced recording segments,
+    event timeline, submissions, pause totals. Every open is audit-logged."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, uid):
+        reg = get_object_or_404(
+            Registration.objects.select_related("user", "contest", "team"), uid=uid
+        )
+        StaffRecordingView.objects.create(staff_user=request.user, registration=reg)
+
+        t0 = review_timeline(reg)
+        chunks = []
+        for c in reg.chunks.order_by("kind", "session", "seq"):
+            # wall-clock start ≈ upload time minus how long the segment ran
+            seg_start = c.created_at - timezone.timedelta(milliseconds=c.duration_ms or 60000)
+            chunks.append({
+                "id": c.id, "kind": c.kind, "session": c.session, "seq": c.seq,
+                "duration_ms": c.duration_ms, "size_bytes": c.size_bytes,
+                "start_ms": ms_between(seg_start, t0),
+                "url": chunk_url(c),
+            })
+        events = [{
+            "kind": e.kind,
+            "at": e.created_at.isoformat(),
+            "offset_ms": ms_between(e.created_at, t0),
+            "detail": e.detail,
+        } for e in reg.proctor_events.order_by("created_at")]
+        subs = [{
+            "id": s.id, "problem": s.problem.title, "problem_id": s.problem_id,
+            "verdict": s.verdict, "score": s.score, "passed": s.passed, "total": s.total,
+            "status": s.status, "created_at": s.created_at.isoformat(),
+            "offset_ms": ms_between(s.created_at, t0),
+        } for s in reg.submissions.select_related("problem").order_by("created_at")]
+        nflags, flag_detail = flag_counts(reg)
+        return Response({
+            "uid": str(reg.uid),
+            "user": reg.user.email,
+            "full_name": reg.user.get_full_name() or reg.user.username,
+            "track": reg.track,
+            "team": reg.team.name if reg.team else None,
+            "contest": {"slug": reg.contest.slug, "title": reg.contest.title},
+            "payment_status": reg.payment_status,
+            "verification_status": reg.verification_status,
+            "verification_notes": reg.verification_notes,
+            "disqualified": reg.disqualified,
+            "disqualified_reason": reg.disqualified_reason,
+            "t0": t0.isoformat(),
+            "paused_seconds": paused_seconds(reg),
+            "flag_count": nflags,
+            "flag_kinds": flag_detail,
+            "chunks": chunks,
+            "events": events,
+            "submissions": subs,
+        })
 
 
 class StaffVisits(APIView):

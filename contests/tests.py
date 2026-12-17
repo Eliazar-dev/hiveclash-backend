@@ -502,3 +502,151 @@ class Phase4Tests(APITestCase):
         self.assertIn(rows[0]["registrations"][0]["verification_status"], ("not_required", "pending", "passed", "failed"))
         self.client.force_authenticate(self.u1)
         self.assertEqual(self.client.get("/api/staff/contests/cert-cup/finalists/").status_code, 403)
+
+
+@override_settings(JUDGE_MODE="sync", DEBUG=True, PAYSTACK_SECRET_KEY="", PAYSTACK_CALLBACK_URL="https://x.test/done")
+class ProctorLockTests(APITestCase):
+    """Heartbeat rule: submissions are refused when the proctoring feed goes silent."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()  # throttle counters live outside the test transaction
+        now = timezone.now()
+        self.contest = Contest.objects.create(
+            title="Lock Cup", slug="lock-cup", status="published",
+            registration_closes_at=now + timedelta(hours=1),
+            starts_at=now - timedelta(minutes=30), ends_at=now + timedelta(hours=2),
+            entry_fee_kes=Decimal("0"),
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P", statement="s", points=10, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="1\n", is_sample=True, order=1)
+        self.user = User.objects.create_user("lock@x.ke", "lock@x.ke", "S3cure-pass-42")
+        self.reg = Registration.objects.create(
+            contest=self.contest, user=self.user, track="full",
+            payment_status="waived", amount_kes=0,
+            proctor_consent_at=now, rules_accepted_at=now, proctor_setup_ok_at=now,
+        )
+        self.client.force_authenticate(self.user)
+
+    def submit(self):
+        return self.client.post(
+            f"/api/contests/lock-cup/problems/{self.problem.id}/submit/",
+            {"language_id": 71, "source_code": "print(1)"}, format="json")
+
+    def test_fresh_heartbeat_allows_submit(self):
+        self.reg.proctor_heartbeat_at = timezone.now()
+        self.reg.save()
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            r = self.submit()
+        self.assertEqual(r.status_code, 202, r.content)
+
+    def test_stale_heartbeat_blocks_submit(self):
+        self.reg.proctor_heartbeat_at = timezone.now() - timedelta(seconds=61)
+        self.reg.save()
+        r = self.submit()
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["code"], "proctor_paused")
+        # a heartbeat revives it
+        h = self.client.post("/api/contests/lock-cup/proctor/heartbeat/", {}, format="json")
+        self.assertEqual(h.status_code, 200)
+        self.reg.refresh_from_db()
+        self.assertIsNotNone(self.reg.proctor_heartbeat_at)
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            self.assertEqual(self.submit().status_code, 202)
+
+    def test_no_heartbeat_blocks_submit(self):
+        self.reg.proctor_heartbeat_at = None
+        self.reg.save()
+        r = self.submit()
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["code"], "proctor_paused")
+
+    def test_lite_track_never_blocked(self):
+        self.reg.track = "lite"
+        self.reg.proctor_heartbeat_at = None
+        self.reg.save()
+        with mock.patch("contests.judge.run_code", side_effect=fake_run):
+            self.assertEqual(self.submit().status_code, 202)
+
+
+@override_settings(JUDGE_MODE="sync", DEBUG=True, PAYSTACK_SECRET_KEY="", PAYSTACK_CALLBACK_URL="https://x.test/done")
+class ReviewApiTests(APITestCase):
+    """Staff review list + per-student review detail."""
+
+    def setUp(self):
+        now = timezone.now()
+        self.staff = User.objects.create_user("boss3@x.ke", "boss3@x.ke", "S3cure-pass-42", is_staff=True)
+        self.user = User.objects.create_user("rev@x.ke", "rev@x.ke", "S3cure-pass-42")
+        self.contest = Contest.objects.create(
+            title="Rev Cup", slug="rev-cup", status="published",
+            registration_closes_at=now + timedelta(hours=1),
+            starts_at=now - timedelta(minutes=30), ends_at=now + timedelta(hours=2),
+            entry_fee_kes=Decimal("0"),
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P", statement="s", points=10, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="1\n", is_sample=True, order=1)
+        self.reg = Registration.objects.create(
+            contest=self.contest, user=self.user, track="full",
+            payment_status="waived", amount_kes=0, proctor_setup_ok_at=now,
+        )
+        self.client.force_authenticate(self.staff)
+
+    def test_review_list_and_detail(self):
+        from .models import ProctorEvent, RecordingChunk, StaffRecordingView, Submission
+
+        # a 30-second pause, a paste flag and a chunk with a session
+        p1 = ProctorEvent.objects.create(registration=self.reg, kind="contest_paused")
+        p2 = ProctorEvent.objects.create(registration=self.reg, kind="contest_resumed")
+        ProctorEvent.objects.filter(pk=p1.pk).update(created_at=timezone.now() - timedelta(minutes=5))
+        ProctorEvent.objects.filter(pk=p2.pk).update(created_at=timezone.now() - timedelta(minutes=5) + timedelta(seconds=30))
+        ProctorEvent.objects.create(registration=self.reg, kind="paste", detail={"length": 900})
+        RecordingChunk.objects.create(
+            registration=self.reg, kind="screen", session="sess-1", seq=0,
+            duration_ms=60000, file="proctor/x.webm", size_bytes=10)
+        Submission.objects.create(registration=self.reg, problem=self.problem, language_id=1, source_code="x", status="done", verdict="accepted", score=10)
+
+        lst = self.client.get("/api/staff/contests/rev-cup/review/")
+        self.assertEqual(lst.status_code, 200, lst.content)
+        rows = lst.json()["rows"]
+        row = next(r for r in rows if r["uid"] == str(self.reg.uid))
+        self.assertEqual(row["paused_seconds"], 30)
+        self.assertEqual(row["flag_count"], 1)  # the paste
+        self.assertEqual(row["chunks"], 1)
+
+        # flagged filter hides clean entries
+        other = User.objects.create_user("clean@x.ke", "clean@x.ke", "S3cure-pass-42")
+        Registration.objects.create(contest=self.contest, user=other, track="lite", payment_status="waived", amount_kes=0)
+        flagged = self.client.get("/api/staff/contests/rev-cup/review/?flagged=1").json()["rows"]
+        self.assertEqual(len(flagged), 1)
+        self.assertEqual(flagged[0]["uid"], str(self.reg.uid))
+
+        # detail payload: timeline pieces + audit log entry
+        d = self.client.get(f"/api/staff/registrations/{self.reg.uid}/review/")
+        self.assertEqual(d.status_code, 200, d.content)
+        body = d.json()
+        self.assertEqual(len(body["chunks"]), 1)
+        self.assertEqual(body["chunks"][0]["session"], "sess-1")
+        self.assertTrue(body["chunks"][0]["url"])
+        self.assertEqual(len(body["events"]), 3)
+        self.assertEqual(len(body["submissions"]), 1)
+        self.assertTrue(StaffRecordingView.objects.filter(registration=self.reg, staff_user=self.staff).exists())
+
+    def test_review_endpoints_staff_only(self):
+        self.client.force_authenticate(self.user)
+        self.assertEqual(self.client.get("/api/staff/contests/rev-cup/review/").status_code, 403)
+        self.assertEqual(self.client.get(f"/api/staff/registrations/{self.reg.uid}/review/").status_code, 403)
+
+    @override_settings(MEDIA_ROOT="/tmp/contest_test_media2")
+    def test_delete_old_recordings_command(self):
+        from io import StringIO
+        from django.core.management import call_command
+        from .models import RecordingChunk
+
+        old = RecordingChunk.objects.create(
+            registration=self.reg, kind="screen", seq=0, file="proctor/old.webm", size_bytes=10)
+        RecordingChunk.objects.filter(pk=old.pk).update(created_at=timezone.now() - timedelta(days=40))
+        RecordingChunk.objects.create(registration=self.reg, kind="screen", session="s2", seq=0, file="proctor/new.webm", size_bytes=10)
+        out = StringIO()
+        call_command("delete_old_recordings", "--days", "30", stdout=out)
+        self.assertEqual(RecordingChunk.objects.count(), 1)
+        self.assertIn("Deleted 1/1", out.getvalue())

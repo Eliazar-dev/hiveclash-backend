@@ -47,7 +47,30 @@ PROCTOR_KINDS = {
     "setup_ok", "wrong_surface", "screen_stopped", "camera_stopped", "mic_stopped",
     "tab_hidden", "tab_visible", "window_blur", "window_focus", "fullscreen_exit",
     "paste", "multiple_faces", "no_face", "note",
+    "session_started", "upload_backlog", "contest_paused", "contest_resumed",
+    "fullscreen_change", "window_resize",
 }
+
+# How stale the proctoring heartbeat may get before submissions are refused.
+PROCTOR_STALE_SECONDS = 60
+
+
+def touch_proctor_activity(reg):
+    """Any sign of life from the proctoring client (event, chunk, heartbeat)."""
+    reg.proctor_heartbeat_at = timezone.now()
+    reg.save(update_fields=["proctor_heartbeat_at"])
+
+
+def proctor_paused(reg, contest):
+    """True when the full-track proctoring feed has gone silent mid-contest."""
+    if not (contest.require_proctoring and reg.track == Registration.Track.FULL):
+        return False
+    if contest.phase() != "running":
+        return False
+    last = reg.proctor_heartbeat_at
+    if last is None:
+        return True
+    return (timezone.now() - last).total_seconds() > PROCTOR_STALE_SECONDS
 
 
 def err(message, code="error", http=400, **extra):
@@ -658,6 +681,8 @@ class SubmitView(APIView):
     def post(self, request, slug, pid):
         contest = get_contest(request, slug)
         reg = require_competing(request, contest)
+        if proctor_paused(reg, contest):
+            return err("Proctoring paused — restore screen sharing to continue.", "proctor_paused", 403)
         problem = get_object_or_404(Problem, id=pid, contest=contest)
         try:
             language_id = int(request.data.get("language_id"))
@@ -791,9 +816,29 @@ class ProctorEventView(APIView):
                 ProctorEvent.objects.create(registration=reg, kind="wrong_surface", detail=detail, client_time=client_time)
                 return err("Share your ENTIRE screen and allow camera and microphone.", "setup_failed")
             reg.proctor_setup_ok_at = timezone.now()
-            reg.save(update_fields=["proctor_setup_ok_at"])
+            reg.proctor_heartbeat_at = timezone.now()
+            reg.save(update_fields=["proctor_setup_ok_at", "proctor_heartbeat_at"])
+        else:
+            touch_proctor_activity(reg)
         ProctorEvent.objects.create(registration=reg, kind=kind, detail=detail, client_time=client_time)
         return Response({"ok": True}, status=201)
+
+
+class ProctorHeartbeatView(APIView):
+    """Lightweight sign-of-life from the proctoring client (every ~15 s).
+    Keeps submissions open; goes stale after PROCTOR_STALE_SECONDS."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "proctor"
+
+    def post(self, request, slug):
+        contest = get_contest(request, slug)
+        reg = get_registration(request, contest)
+        if not reg or not reg.can_compete:
+            return err("Not registered or not paid.", "not_registered", 403)
+        if reg.track == Registration.Track.FULL:
+            touch_proctor_activity(reg)
+        return Response({"ok": True})
 
 
 def _proctor_registration(request, slug):
@@ -829,7 +874,9 @@ class ProctorChunkPresignView(APIView):
         content_type = request.data.get("content_type") or "video/webm"
         if kind not in ("screen", "camera") or content_type not in ("video/webm", "video/mp4"):
             return err("kind and a supported content_type required.", "invalid")
-        key = storage.chunk_key(contest.slug, reg.uid, kind, seq)
+        session = str(request.data.get("session") or "")[:40]
+        touch_proctor_activity(reg)
+        key = storage.chunk_key(contest.slug, reg.uid, kind, seq, session=session)
         return Response({
             "upload_url": storage.presign_put(key, content_type),
             "key": key,
@@ -856,6 +903,12 @@ class RecordingChunkView(APIView):
             return err("seq required.", "invalid")
         if kind not in ("screen", "camera"):
             return err("kind and file required.", "invalid")
+        session = str(request.data.get("session") or "")[:40]
+        try:
+            duration_ms = int(request.data.get("duration_ms"))
+        except (TypeError, ValueError):
+            duration_ms = None
+        touch_proctor_activity(reg)
 
         key = request.data.get("key")
         if key:
@@ -868,7 +921,8 @@ class RecordingChunkView(APIView):
             if size is None:
                 return err("Upload not found — PUT the file to the presigned URL first.", "missing_object", 409)
             chunk, created = RecordingChunk.objects.get_or_create(
-                registration=reg, kind=kind, seq=seq, defaults={"file": key, "size_bytes": size}
+                registration=reg, kind=kind, session=session, seq=seq,
+                defaults={"file": key, "size_bytes": size, "duration_ms": duration_ms},
             )
             return Response({"ok": True, "duplicate": not created}, status=201 if created else 200)
 
@@ -878,7 +932,8 @@ class RecordingChunkView(APIView):
         if f.size > settings.MAX_CHUNK_BYTES:
             return err("Chunk too large.", "too_large", 413)
         chunk, created = RecordingChunk.objects.get_or_create(
-            registration=reg, kind=kind, seq=seq, defaults={"file": f, "size_bytes": f.size}
+            registration=reg, kind=kind, session=session, seq=seq,
+            defaults={"file": f, "size_bytes": f.size, "duration_ms": duration_ms},
         )
         return Response({"ok": True, "duplicate": not created}, status=201 if created else 200)
 

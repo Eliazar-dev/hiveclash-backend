@@ -167,6 +167,7 @@ class Registration(models.Model):
     proctor_consent_at = models.DateTimeField(null=True, blank=True)
     rules_accepted_at = models.DateTimeField(null=True, blank=True)
     proctor_setup_ok_at = models.DateTimeField(null=True, blank=True)
+    proctor_heartbeat_at = models.DateTimeField(null=True, blank=True, help_text="Last sign of life from the proctoring client; submissions are refused if stale.")
 
     verification_status = models.CharField(max_length=14, choices=Verify.choices, default=Verify.NOT_REQUIRED)
     verification_notes = models.TextField(blank=True)
@@ -250,14 +251,16 @@ class RecordingChunk(models.Model):
 
     registration = models.ForeignKey(Registration, on_delete=models.CASCADE, related_name="chunks")
     kind = models.CharField(max_length=8, choices=Kind.choices)
+    session = models.CharField(max_length=40, blank=True, default="", help_text="Recording session id; a new one starts after reload/re-share.")
     seq = models.PositiveIntegerField()
+    duration_ms = models.PositiveIntegerField(null=True, blank=True, help_text="How long this segment ran, for timeline sync.")
     file = models.FileField(upload_to="proctor/%Y/%m/%d/")
     size_bytes = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        unique_together = [("registration", "kind", "seq")]
-        ordering = ["registration", "kind", "seq"]
+        unique_together = [("registration", "kind", "session", "seq")]
+        ordering = ["registration", "kind", "session", "seq"]
 
 
 class Certificate(models.Model):
@@ -276,6 +279,13 @@ class Certificate(models.Model):
 
     def __str__(self):
         return f"cert:{self.code} {self.holder_name} #{self.rank}"
+
+
+class StaffRecordingView(models.Model):
+    """Audit log: every time a staff member opens a student's recordings."""
+    staff_user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="recording_views")
+    registration = models.ForeignKey(Registration, on_delete=models.CASCADE, related_name="recording_views")
+    created_at = models.DateTimeField(auto_now_add=True)
 
 
 class Visit(models.Model):
