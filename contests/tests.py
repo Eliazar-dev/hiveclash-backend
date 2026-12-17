@@ -831,3 +831,60 @@ class AutoDQTests(APITestCase):
         self.reg.refresh_from_db()
         self.assertFalse(self.reg.disqualified)
         self.assertIn("Verified on call", self.reg.verification_notes)
+
+
+class LoadContestTests(APITestCase):
+    """The load_contest management command: draft creation, counts, refusals."""
+
+    def _payload(self, slug="cup-test", samples=True, hidden=True):
+        tests = []
+        if samples:
+            tests.append({"input_data": "1\n", "expected_output": "1\n", "is_sample": True})
+        if hidden:
+            tests.append({"input_data": "2\n", "expected_output": "2\n", "is_sample": False})
+        return {
+            "title": "Test Cup", "slug": slug, "tagline": "t", "description": "d", "rules": "r",
+            "entry_fee_kes": "500.00", "prize_1": "p1", "allow_teams": True, "max_team_size": 3,
+            "max_participants": 10, "allowed_languages": [{"id": 71, "name": "Python 3"}],
+            "require_proctoring": True, "allow_lite_track": True, "freeze_minutes": 10,
+            "wrong_attempt_penalty": 5,
+            "problems": [
+                {"title": "P1", "statement": "## Hi\n\n**bold**", "points": 100, "cpu_time_limit": 2.0,
+                 "memory_limit_kb": 256000, "editorial": "ed", "hints": [["hint one", 10]], "tests": tests},
+            ],
+        }
+
+    def _write(self, payload):
+        import json, tempfile, os
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_loads_draft_with_counts(self):
+        from django.core.management import call_command
+        path = self._write(self._payload())
+        call_command("load_contest", path, starts="2030-01-10 14:00", hours=0.75, verbosity=0)
+        c = Contest.objects.get(slug="cup-test")
+        self.assertEqual(c.status, "draft")
+        self.assertEqual(c.problems.count(), 1)
+        self.assertEqual(c.problems.first().tests.count(), 2)
+        self.assertEqual(c.problems.first().hints.count(), 1)
+        self.assertEqual((c.ends_at - c.starts_at).total_seconds(), 0.75 * 3600)
+
+    def test_duplicate_slug_refused_without_replace(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        path = self._write(self._payload())
+        call_command("load_contest", path, starts="2030-01-10 14:00", hours=1, verbosity=0)
+        with self.assertRaises(CommandError):
+            call_command("load_contest", path, starts="2030-01-11 14:00", hours=1, verbosity=0)
+
+    def test_problem_needs_sample_and_hidden(self):
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        path = self._write(self._payload(samples=True, hidden=False))
+        with self.assertRaises(CommandError):
+            call_command("load_contest", path, starts="2030-01-10 14:00", hours=1, verbosity=0)
+        self.assertFalse(Contest.objects.filter(slug="cup-test").exists())
