@@ -260,6 +260,24 @@ class RecordingChunk(models.Model):
         ordering = ["registration", "kind", "seq"]
 
 
+class Certificate(models.Model):
+    """Issued certificate for a contest placement. `code` is the public
+    verification token embedded in the QR code."""
+    code = models.UUIDField(default=uuid.uuid4, editable=False, unique=True)
+    registration = models.ForeignKey(Registration, on_delete=models.CASCADE, related_name="certificates")
+    contest = models.ForeignKey(Contest, on_delete=models.CASCADE, related_name="certificates")
+    holder_name = models.CharField(max_length=160)
+    rank = models.PositiveIntegerField()
+    image_path = models.CharField(max_length=300, blank=True)
+    issued_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [("registration", "rank")]
+
+    def __str__(self):
+        return f"cert:{self.code} {self.holder_name} #{self.rank}"
+
+
 class Profile(models.Model):
     """Extra account fields that don't belong on auth.User: avatar, email
     verification state and the pending OTP code."""

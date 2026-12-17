@@ -14,7 +14,7 @@ from collections import defaultdict
 from .models import HintUnlock, Registration, Submission
 
 
-def build_leaderboard(contest, before=None):
+def build_leaderboard(contest, before=None, include_reg_ids=False):
     regs = list(
         Registration.objects.filter(contest=contest, disqualified=False)
         .exclude(payment_status=Registration.Pay.PENDING)
@@ -81,19 +81,20 @@ def build_leaderboard(contest, before=None):
                 solved += 1
             if best_time and (last_time is None or best_time > last_time):
                 last_time = best_time
-        rows.append(
-            {
-                "name": e["name"],
-                "is_team": e["is_team"],
-                "members": e["members"] if e["is_team"] else [],
-                "track": "full" if all(r.track == Registration.Track.FULL for r in e["regs"]) else "lite",
-                "prize_eligible": all(r.prize_eligible for r in e["regs"]),
-                "total": total,
-                "solved": solved,
-                "last_improve": last_time,
-                "problems": per_problem,
-            }
-        )
+        row = {
+            "name": e["name"],
+            "is_team": e["is_team"],
+            "members": e["members"] if e["is_team"] else [],
+            "track": "full" if all(r.track == Registration.Track.FULL for r in e["regs"]) else "lite",
+            "prize_eligible": all(r.prize_eligible for r in e["regs"]),
+            "total": total,
+            "solved": solved,
+            "last_improve": last_time,
+            "problems": per_problem,
+        }
+        if include_reg_ids:
+            row["_reg_ids"] = [r.id for r in e["regs"]]
+        rows.append(row)
 
     rows.sort(key=lambda r: (-r["total"], r["last_improve"].timestamp() if r["last_improve"] else float("inf")))
     for i, r in enumerate(rows, start=1):

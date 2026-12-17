@@ -12,7 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APITestCase
 
 from .judge import normalize
-from .models import Contest, Hint, Problem, Registration, TestCase
+from .models import Contest, Hint, Problem, Registration, Submission, TestCase
 
 User = get_user_model()
 
@@ -434,3 +434,71 @@ class StaffApiTests(APITestCase):
         self.assertEqual(teams, [])
         # invalid contest filter just returns empty
         self.assertEqual(self.client.get("/api/staff/registrations/?contest=nope").json(), [])
+
+
+class Phase4Tests(APITestCase):
+    """Certificates, similarity report and finalist listing."""
+
+    def setUp(self):
+        now = timezone.now()
+        self.staff = User.objects.create_user("boss2@x.ke", "boss2@x.ke", "S3cure-pass-42", is_staff=True)
+        self.u1 = User.objects.create_user("a@x.ke", "a@x.ke", "S3cure-pass-42", first_name="Alice")
+        self.u2 = User.objects.create_user("b@x.ke", "b@x.ke", "S3cure-pass-42", first_name="Bob")
+        self.contest = Contest.objects.create(
+            title="Cert Cup", slug="cert-cup", status="published",
+            registration_closes_at=now - timedelta(hours=1),
+            starts_at=now - timedelta(hours=2), ends_at=now - timedelta(hours=1),
+            entry_fee_kes=Decimal("0"), results_released=True,
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P1", statement="s", points=50, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="1\n", is_sample=True, order=1)
+        self.reg1 = Registration.objects.create(contest=self.contest, user=self.u1, track="full", payment_status="waived", amount_kes=0)
+        self.reg2 = Registration.objects.create(contest=self.contest, user=self.u2, track="full", payment_status="waived", amount_kes=0)
+        src = "def solve():\n    n = int(input())\n    print(n * 2)\n"
+        Submission.objects.create(registration=self.reg1, problem=self.problem, language_id=1, source_code=src, status="done", verdict="accepted", score=50)
+        Submission.objects.create(registration=self.reg2, problem=self.problem, language_id=1, source_code=src, status="done", verdict="accepted", score=50)
+        self.client.force_authenticate(self.staff)
+
+    def test_certificates_issue_verify_image(self):
+        r = self.client.post("/api/staff/contests/cert-cup/certificates/", {"top": 3}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        certs = r.json()["certificates"]
+        self.assertGreaterEqual(len(certs), 1)
+        code = certs[0]["code"]
+        # public verify endpoint, no auth
+        self.client.force_authenticate(None)
+        v = self.client.get(f"/api/certificates/{code}/")
+        self.assertEqual(v.status_code, 200)
+        self.assertTrue(v.json()["valid"])
+        self.assertEqual(v.json()["rank"], 1)
+        img = self.client.get(f"/api/certificates/{code}/image/")
+        self.assertEqual(img.status_code, 200)
+        self.assertEqual(img["Content-Type"], "image/png")
+        # unknown code 404s
+        import uuid
+        self.assertEqual(self.client.get(f"/api/certificates/{uuid.uuid4()}/").status_code, 404)
+
+    def test_certificates_staff_only(self):
+        self.client.force_authenticate(self.u1)
+        self.assertEqual(self.client.get("/api/staff/contests/cert-cup/certificates/").status_code, 403)
+        self.assertEqual(self.client.post("/api/staff/contests/cert-cup/certificates/", {}, format="json").status_code, 403)
+        self.client.force_authenticate(self.staff)
+
+    def test_similarity_flags_copy(self):
+        r = self.client.get("/api/staff/contests/cert-cup/similarity/?threshold=0.8")
+        self.assertEqual(r.status_code, 200)
+        pairs = r.json()["pairs"]
+        self.assertTrue(any(p["user_a"] in ("a@x.ke", "b@x.ke") and p["user_b"] in ("a@x.ke", "b@x.ke") for p in pairs))
+        self.client.force_authenticate(self.u1)
+        self.assertEqual(self.client.get("/api/staff/contests/cert-cup/similarity/").status_code, 403)
+        self.client.force_authenticate(self.staff)
+
+    def test_finalists_lists_top_with_verification(self):
+        r = self.client.get("/api/staff/contests/cert-cup/finalists/")
+        self.assertEqual(r.status_code, 200)
+        rows = r.json()["rows"]
+        self.assertTrue(rows)
+        self.assertIn("registrations", rows[0])
+        self.assertIn(rows[0]["registrations"][0]["verification_status"], ("not_required", "pending", "passed", "failed"))
+        self.client.force_authenticate(self.u1)
+        self.assertEqual(self.client.get("/api/staff/contests/cert-cup/finalists/").status_code, 403)

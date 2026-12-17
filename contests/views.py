@@ -6,6 +6,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.core.files.storage import default_storage
 from django.db import connection, transaction
 from django.db.models import Count
 from django.shortcuts import get_object_or_404
@@ -19,8 +20,10 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from . import mail, payments, storage
+from .certificates import certificate_payload
 from .judge import judge_tests
 from .models import (
+    Certificate,
     Contest,
     Hint,
     HintUnlock,
@@ -462,7 +465,40 @@ class ContestMe(APIView):
 
     def get(self, request, slug):
         contest = get_contest(request, slug)
-        return Response({"registration": reg_payload(get_registration(request, contest))})
+        certs = [
+            certificate_payload(c)
+            for c in Certificate.objects.filter(
+                contest=contest, registration__user=request.user
+            ).select_related("contest")
+        ]
+        return Response({"registration": reg_payload(get_registration(request, contest)), "certificates": certs})
+
+
+class CertificateVerify(APIView):
+    """Public verification: GET /api/certificates/<code>/ returns the cert details."""
+    permission_classes = [AllowAny]
+
+    def get(self, request, code):
+        cert = Certificate.objects.filter(code=code).select_related("contest").first()
+        if not cert:
+            return err("Certificate not found.", "not_found", 404)
+        return Response({"valid": True, **certificate_payload(cert)})
+
+
+class CertificateImage(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, code):
+        from django.http import FileResponse
+
+        cert = Certificate.objects.filter(code=code).first()
+        if not cert or not cert.image_path:
+            return err("Not found.", "not_found", 404)
+        try:
+            f = default_storage.open(cert.image_path, "rb")
+        except Exception:
+            return err("Image unavailable.", "not_found", 404)
+        return FileResponse(f, content_type="image/png")
 
 
 class PaymentVerify(APIView):

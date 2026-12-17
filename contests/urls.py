@@ -20,6 +20,8 @@ urlpatterns = [
     path("contests/<slug:slug>/register/", v.ContestRegisterView.as_view()),
     path("contests/<slug:slug>/pay/", v.ContestPayView.as_view()),
     path("contests/<slug:slug>/me/", v.ContestMe.as_view()),
+    path("certificates/<uuid:code>/", v.CertificateVerify.as_view()),
+    path("certificates/<uuid:code>/image/", v.CertificateImage.as_view()),
     path("contests/<slug:slug>/problems/", v.ProblemList.as_view()),
     path("contests/<slug:slug>/problems/<int:pid>/submit/", v.SubmitView.as_view()),
     path("contests/<slug:slug>/problems/<int:pid>/run/", v.RunSamplesView.as_view()),
@@ -45,6 +47,9 @@ urlpatterns = [
     path("staff/submissions/", sv.StaffSubmissions.as_view()),
     path("staff/payments/", sv.StaffPayments.as_view()),
     path("staff/teams/", sv.StaffTeams.as_view()),
+    path("staff/contests/<slug:slug>/certificates/", sv.StaffCertificates.as_view()),
+    path("staff/contests/<slug:slug>/similarity/", sv.StaffSimilarity.as_view()),
+    path("staff/contests/<slug:slug>/finalists/", sv.StaffFinalists.as_view()),
     # payments
     path("payments/verify/", v.PaymentVerify.as_view()),
     path("payments/simulate/", v.PaymentSimulate.as_view()),

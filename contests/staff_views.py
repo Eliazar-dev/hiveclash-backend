@@ -13,7 +13,9 @@ from rest_framework.permissions import IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .certificates import certificate_payload, issue_certificates
 from .models import (
+    Certificate,
     Contest,
     Hint,
     Payment,
@@ -25,6 +27,7 @@ from .models import (
     TestCase,
     default_languages,
 )
+from .scoring import build_leaderboard
 
 User = get_user_model()
 
@@ -423,3 +426,121 @@ class StaffTeams(APIView):
         if contest:
             qs = qs.filter(contest__slug=contest)
         return Response([team_payload(t) for t in qs.order_by("-created_at")[:500]])
+
+
+# ---------- phase 4: certificates, similarity, finalists ----------
+class StaffCertificates(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        return Response([certificate_payload(c) for c in contest.certificates.select_related("registration__user").order_by("rank", "issued_at")])
+
+    def post(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        top = min(int(request.data.get("top", 3) or 3), 50)
+        certs = issue_certificates(contest, top=top)
+        return Response({"issued": len(certs), "certificates": [certificate_payload(c) for c in certs]}, status=201)
+
+
+def _normalize_source(src):
+    import re
+
+    src = re.sub(r"//[^\n]*", "", src)
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"#[^\n]*", "", src)
+    return re.sub(r"\s+", " ", src).strip().lower()
+
+
+class StaffSimilarity(APIView):
+    """Flag pairs of contestants whose best submissions look copied.
+    GET /api/staff/contests/<slug>/similarity/?threshold=0.85"""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug):
+        import difflib
+
+        contest = get_object_or_404(Contest, slug=slug)
+        threshold = float(request.query_params.get("threshold", 0.85))
+        regs = list(
+            Registration.objects.filter(contest=contest, disqualified=False)
+            .exclude(payment_status=Registration.Pay.PENDING)
+            .select_related("user")[:100]
+        )
+        # best DONE submission per (reg, problem)
+        subs = (
+            Submission.objects.filter(registration__in=regs, status=Submission.Status.DONE, score__gt=0)
+            .order_by("registration_id", "problem_id", "-score", "created_at")
+        )
+        best = {}
+        for s in subs:
+            best.setdefault((s.registration_id, s.problem_id), s)
+        by_problem = {}
+        for (rid, pid), s in best.items():
+            by_problem.setdefault(pid, {})[rid] = s
+
+        pairs = {}
+        for pid, entries in by_problem.items():
+            items = [(rid, _normalize_source(s.source_code)) for rid, s in entries.items() if len(s.source_code) > 40]
+            for i in range(len(items)):
+                for j in range(i + 1, len(items)):
+                    a, b = items[i], items[j]
+                    if a[0] == b[0]:
+                        continue
+                    sm = difflib.SequenceMatcher(None, a[1], b[1], autojunk=False)
+                    if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+                        continue
+                    ratio = sm.ratio()
+                    if ratio >= threshold:
+                        key = tuple(sorted((a[0], b[0])))
+                        pairs.setdefault(key, {"ratio": 0, "problems": []})
+                        if ratio > pairs[key]["ratio"]:
+                            pairs[key]["ratio"] = round(ratio, 3)
+                        problem = Problem.objects.filter(id=pid).first()
+                        pairs[key]["problems"].append(problem.title if problem else f"#{pid}")
+
+        reg_map = {r.id: r for r in regs}
+        out = []
+        for (ra, rb), info in sorted(pairs.items(), key=lambda kv: -kv[1]["ratio"]):
+            out.append({
+                "user_a": reg_map[ra].user.email,
+                "user_b": reg_map[rb].user.email,
+                "ratio": info["ratio"],
+                "problems": sorted(set(info["problems"])),
+            })
+        return Response({"pairs": out, "registrations_checked": len(regs)})
+
+
+class StaffFinalists(APIView):
+    """Top leaderboard rows with their verification status for the live check."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        top = min(int(request.query_params.get("top", 10) or 10), 50)
+        rows = [r for r in build_leaderboard(contest, include_reg_ids=True)][:top]
+        reg_ids = []
+        row_reg_ids = {}
+        for row in rows:
+            ids = row.pop("_reg_ids", [])
+            row_reg_ids[row["rank"]] = ids
+            reg_ids.extend(ids)
+        regs = {r.id: r for r in Registration.objects.filter(id__in=reg_ids).select_related("user", "team")}
+        out = []
+        for row in rows:
+            row_regs = [regs[i] for i in row_reg_ids.get(row["rank"], []) if i in regs]
+            out.append({
+                **row,
+                "registrations": [
+                    {
+                        "uid": str(r.uid),
+                        "user": r.user.email,
+                        "track": r.track,
+                        "verification_status": r.verification_status,
+                        "verification_notes": r.verification_notes,
+                        "disqualified": r.disqualified,
+                    }
+                    for r in row_regs
+                ],
+            })
+        return Response({"rows": out})
