@@ -434,12 +434,17 @@ class ContestRegisterView(APIView):
             verification_status=Registration.Verify.NOT_REQUIRED,
         )
         out = {"registration": reg_payload(reg)}
+        paid = fee <= 0
         if fee > 0:
             try:
                 out["payment"] = payments.start_payment(reg, request.user.email)
             except Exception:
                 log.exception("Could not start payment")
                 out["payment_error"] = "Could not start payment. Use 'Pay now' on the contest page to retry."
+        try:
+            mail.send_registration_email(request.user, contest, track, paid=paid)
+        except Exception:
+            log.exception("registration email failed for %s", request.user.email)
         return Response(out, status=201)
 
 
@@ -549,7 +554,11 @@ class PaymentVerify(APIView):
                 log.exception("verify failed")
         pay.refresh_from_db()
         pay.registration.refresh_from_db()
-        return Response({"status": pay.status, "payment_status": pay.registration.payment_status})
+        return Response({
+            "status": pay.status,
+            "payment_status": pay.registration.payment_status,
+            "contest": pay.registration.contest.slug,
+        })
 
 
 class PaymentSimulate(APIView):

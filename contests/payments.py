@@ -55,9 +55,17 @@ def mark_paid(reference, raw=None):
         pay.raw = raw or pay.raw
         pay.save(update_fields=["status", "raw"])
     reg = pay.registration
-    if reg.payment_status == Registration.Pay.PENDING:
+    just_paid = reg.payment_status == Registration.Pay.PENDING
+    if just_paid:
         reg.payment_status = Registration.Pay.PAID
         reg.save(update_fields=["payment_status"])
+    if just_paid:
+        try:
+            from . import mail
+
+            mail.send_receipt_email(reg, pay)
+        except Exception:
+            log.exception("receipt email failed for %s", reg.user.email)
     return reg
 
 

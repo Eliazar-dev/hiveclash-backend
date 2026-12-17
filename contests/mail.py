@@ -55,6 +55,50 @@ def send_otp_email(email, code):
     send_branded("Verify your email", "Email verification", body, [email])
 
 
+def send_registration_email(user, contest, track, paid):
+    body = f"""
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        You're registered for <strong>{contest.title}</strong>
+        ({"paid entry" if paid else "payment pending"}, {track} track).
+      </p>
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        Contest runs <strong>{contest.starts_at.strftime("%d %b %Y, %H:%M UTC")}</strong> →
+        <strong>{contest.ends_at.strftime("%d %b %Y, %H:%M UTC")}</strong>.
+        {"Head to the contest page and join the room when it starts." if paid else "Complete your payment from the contest page to unlock your spot."}
+      </p>
+      <p style="margin-top:18px;">
+        <a href="{settings.FRONTEND_URL}/c/{contest.slug}" style="display:inline-block;background:{PRIMARY};color:#fff;
+           text-decoration:none;padding:11px 22px;border-radius:9px;font-weight:600;">
+          Open contest page
+        </a>
+      </p>
+    """
+    send_branded(
+        "You're registered!" if paid else "Registration received",
+        f"Registered for {contest.title}",
+        body,
+        [user.email],
+    )
+
+
+def send_receipt_email(registration, payment):
+    body = f"""
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        Payment confirmed — thank you for entering <strong>{registration.contest.title}</strong>.
+      </p>
+      <table style="width:100%;border-collapse:collapse;margin:14px 0;font-size:14px;">
+        <tr><td style="padding:6px 0;color:#8a7d68;">Amount</td><td style="text-align:right;font-weight:700;">KES {payment.amount_kes}</td></tr>
+        <tr><td style="padding:6px 0;color:#8a7d68;">Reference</td><td style="text-align:right;font-family:monospace;font-size:13px;">{payment.reference}</td></tr>
+        <tr><td style="padding:6px 0;color:#8a7d68;">Track</td><td style="text-align:right;">{registration.get_track_display()}</td></tr>
+      </table>
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        Contest: <strong>{registration.contest.starts_at.strftime("%d %b %Y, %H:%M UTC")}</strong>.
+        See you in the room — good luck!
+      </p>
+    """
+    send_branded("Payment confirmed", f"Receipt — {registration.contest.title}", body, [registration.user.email])
+
+
 def send_welcome_email(user):
     body = f"""
       <p style="color:#4a4033;font-size:15px;line-height:1.6;">
