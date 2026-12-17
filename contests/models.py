@@ -258,3 +258,18 @@ class RecordingChunk(models.Model):
     class Meta:
         unique_together = [("registration", "kind", "seq")]
         ordering = ["registration", "kind", "seq"]
+
+
+class Profile(models.Model):
+    """Extra account fields that don't belong on auth.User: avatar, email
+    verification state and the pending OTP code."""
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name="profile")
+    avatar_url = models.URLField(max_length=500, blank=True)
+    email_verified_at = models.DateTimeField(null=True, blank=True)
+    otp_code_hash = models.CharField(max_length=128, blank=True)
+    otp_expires_at = models.DateTimeField(null=True, blank=True)
+    otp_attempts = models.PositiveIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"profile:{self.user_id}"

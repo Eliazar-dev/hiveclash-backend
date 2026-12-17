@@ -1,0 +1,71 @@
+"""Branded transactional emails for HiveClash."""
+from django.conf import settings
+from django.core.mail import send_mail
+
+BRAND = "HiveClash"
+TAGLINE = "Code. Clash. Climb the hive."
+PRIMARY = "#7C3AED"
+ACCENT = "#EC4899"
+
+
+def _shell(title, body_html):
+    return f"""<!DOCTYPE html>
+<html><body style="margin:0;padding:0;background:#f5f1e8;font-family:Segoe UI,Arial,sans-serif;">
+  <div style="max-width:560px;margin:24px auto;background:#fffdf7;border-radius:14px;overflow:hidden;border:1px solid #e8ddc8;">
+    <div style="background:linear-gradient(135deg,{PRIMARY},{ACCENT});padding:22px 28px;">
+      <div style="color:#fff;font-size:22px;font-weight:800;letter-spacing:-0.5px;">{BRAND}</div>
+      <div style="color:rgba(255,255,255,0.85);font-size:12px;margin-top:2px;">{TAGLINE}</div>
+    </div>
+    <div style="padding:28px;">
+      <h2 style="margin:0 0 14px;color:#2a2118;font-size:18px;">{title}</h2>
+      {body_html}
+    </div>
+    <div style="padding:16px 28px;border-top:1px solid #eee4cf;color:#9a8b74;font-size:12px;">
+      {BRAND} by Techive IT Solutions &middot; You received this because you have an account.
+    </div>
+  </div>
+</body></html>"""
+
+
+def send_branded(subject, title, body_html, to):
+    text = f"{BRAND}: {title}\n\n{subject}\n\n{TAGLINE}"
+    send_mail(
+        subject=f"{BRAND} — {subject}",
+        message=text,
+        html_message=_shell(title, body_html),
+        from_email=settings.DEFAULT_FROM_EMAIL,
+        recipient_list=[to],
+        fail_silently=False,
+    )
+
+
+def send_otp_email(email, code):
+    body = f"""
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        Use this code to verify your email address. It expires in <strong>15 minutes</strong>.
+      </p>
+      <div style="text-align:center;margin:22px 0;">
+        <span style="display:inline-block;background:#f5f1e8;border:1px dashed {PRIMARY};border-radius:10px;
+                     padding:14px 34px;font-size:30px;font-weight:800;letter-spacing:8px;color:{PRIMARY};">
+          {code}
+        </span>
+      </div>
+      <p style="color:#8a7d68;font-size:13px;">If you didn't request this, you can ignore this email.</p>
+    """
+    send_branded("Verify your email", "Email verification", body, [email])
+
+
+def send_welcome_email(user):
+    body = f"""
+      <p style="color:#4a4033;font-size:15px;line-height:1.6;">
+        Welcome to the hive, <strong>{user.get_full_name() or user.username}</strong>!
+        Your account is ready — browse open contests and enter your first clash.
+      </p>
+      <p style="margin-top:18px;">
+        <a href="{settings.FRONTEND_URL}/contests" style="display:inline-block;background:{PRIMARY};color:#fff;
+           text-decoration:none;padding:11px 22px;border-radius:9px;font-weight:600;">
+          Browse contests
+        </a>
+      </p>
+    """
+    send_branded("Welcome aboard!", "Welcome to HiveClash", body, [user.email])

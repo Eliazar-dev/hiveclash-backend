@@ -10,6 +10,10 @@ urlpatterns = [
     path("auth/token/", TokenObtainPairView.as_view()),
     path("auth/token/refresh/", TokenRefreshView.as_view()),
     path("auth/me/", v.Me.as_view()),
+    path("auth/google/", v.GoogleLogin.as_view()),
+    path("auth/verify-otp/", v.VerifyOTP.as_view()),
+    path("auth/resend-otp/", v.ResendOTP.as_view()),
+    path("auth/profile/", v.ProfileView.as_view()),
     # contests
     path("contests/", v.ContestList.as_view()),
     path("contests/<slug:slug>/", v.ContestDetail.as_view()),

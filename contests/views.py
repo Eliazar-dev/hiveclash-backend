@@ -18,13 +18,14 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from . import payments, storage
+from . import mail, payments, storage
 from .judge import judge_tests
 from .models import (
     Contest,
     Hint,
     HintUnlock,
     Payment,
+    Profile,
     ProctorEvent,
     Problem,
     RecordingChunk,
@@ -165,6 +166,47 @@ def problem_payload(problem, reg, show_editorial):
 
 
 # ---------- auth ----------
+OTP_TTL_MINUTES = 15
+OTP_MAX_ATTEMPTS = 5
+
+
+def issue_otp(profile):
+    import hashlib
+    import secrets
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    profile.otp_code_hash = hashlib.sha256(f"{profile.user_id}:{code}".encode()).hexdigest()
+    profile.otp_expires_at = timezone.now() + timezone.timedelta(minutes=OTP_TTL_MINUTES)
+    profile.otp_attempts = 0
+    profile.save(update_fields=["otp_code_hash", "otp_expires_at", "otp_attempts"])
+    return code
+
+
+def auth_payload(user):
+    from rest_framework_simplejwt.tokens import RefreshToken
+
+    refresh = RefreshToken.for_user(user)
+    profile, _ = Profile.objects.get_or_create(user=user)
+    return {
+        "access": str(refresh.access_token),
+        "refresh": str(refresh),
+        "user": user_payload(user, profile),
+    }
+
+
+def user_payload(user, profile=None):
+    if profile is None:
+        profile, _ = Profile.objects.get_or_create(user=user)
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.get_full_name() or user.username,
+        "is_staff": user.is_staff,
+        "avatar_url": profile.avatar_url,
+        "email_verified": profile.email_verified_at is not None,
+    }
+
+
 class RegisterAccount(APIView):
     permission_classes = [AllowAny]
     throttle_classes = [ScopedRateThrottle]
@@ -185,15 +227,135 @@ class RegisterAccount(APIView):
             return err(" ".join(e.messages), "weak_password")
         first, _, last = full_name.partition(" ")
         user = User.objects.create_user(username=email, email=email, password=password, first_name=first, last_name=last)
+        profile = Profile.objects.create(user=user)
+        try:
+            mail.send_otp_email(email, issue_otp(profile))
+            mail.send_welcome_email(user)
+        except Exception:
+            log.exception("welcome/otp email failed for %s", email)
         return Response({"id": user.id, "email": user.email}, status=201)
+
+
+class GoogleLogin(APIView):
+    """Verify a Google Identity Services ID token and log the user in."""
+    permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token as google_id_token
+
+        credential = (request.data.get("credential") or "").strip()
+        if not credential:
+            return err("Missing Google credential.", "invalid")
+        try:
+            info = google_id_token.verify_oauth2_token(
+                credential,
+                google_requests.Request(),
+                settings.GOOGLE_CLIENT_ID or None,
+            )
+        except ValueError:
+            return err("Google sign-in failed. Please try again.", "google_invalid")
+        if info.get("email_verified") is not True:
+            return err("Your Google email is not verified.", "email_unverified")
+        email = info["email"].lower()
+        user = User.objects.filter(email__iexact=email).first() or User.objects.filter(username=email).first()
+        if user is None:
+            name = info.get("name") or email.split("@")[0]
+            first, _, last = name.partition(" ")
+            user = User.objects.create_user(
+                username=email, email=email,
+                first_name=first, last_name=last,
+            )
+            user.set_unusable_password()
+            user.save()
+            try:
+                mail.send_welcome_email(user)
+            except Exception:
+                log.exception("welcome email failed for google user %s", email)
+        profile, _ = Profile.objects.get_or_create(user=user)
+        if info.get("picture") and profile.avatar_url != info["picture"]:
+            profile.avatar_url = info["picture"]
+        if profile.email_verified_at is None:
+            profile.email_verified_at = timezone.now()
+        profile.save()
+        return Response(auth_payload(user))
+
+
+class VerifyOTP(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        import hashlib
+
+        code = "".join(ch for ch in str(request.data.get("code") or "") if ch.isdigit())
+        profile = Profile.objects.filter(user=request.user).first()
+        if not profile or not profile.otp_code_hash:
+            return err("No verification code was sent. Request a new one.", "no_code", 400)
+        if profile.otp_attempts >= OTP_MAX_ATTEMPTS:
+            return err("Too many attempts. Request a new code.", "too_many_attempts", 429)
+        if profile.otp_expires_at and profile.otp_expires_at < timezone.now():
+            return err("That code has expired. Request a new one.", "expired")
+        expected = hashlib.sha256(f"{request.user.id}:{code}".encode()).hexdigest()
+        if code != "" and expected == profile.otp_code_hash:
+            profile.otp_code_hash = ""
+            profile.otp_expires_at = None
+            profile.otp_attempts = 0
+            profile.email_verified_at = timezone.now()
+            profile.save()
+            return Response(user_payload(request.user, profile))
+        profile.otp_attempts += 1
+        profile.save(update_fields=["otp_attempts"])
+        return err("Incorrect code. Try again.", "bad_code")
+
+
+class ResendOTP(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
+    def post(self, request):
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        if profile.email_verified_at is not None:
+            return Response({"detail": "Email already verified."})
+        try:
+            mail.send_otp_email(request.user.email, issue_otp(profile))
+        except Exception:
+            log.exception("otp resend failed for %s", request.user.email)
+            return err("Could not send the email right now. Try again later.", "email_failed", 502)
+        return Response({"detail": "Code sent."})
+
+
+class ProfileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response(user_payload(request.user))
+
+    def patch(self, request):
+        u = request.user
+        first = (request.data.get("first_name") or "").strip()
+        last = (request.data.get("last_name") or "").strip()
+        if first or last:
+            u.first_name = first or u.first_name
+            u.last_name = last or u.last_name
+            u.save(update_fields=["first_name", "last_name"])
+        profile = Profile.objects.get(user=u)
+        avatar = (request.data.get("avatar_url") or "").strip()
+        if avatar:
+            profile.avatar_url = avatar[:500]
+            profile.save(update_fields=["avatar_url"])
+        return Response(user_payload(u, profile))
 
 
 class Me(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        u = request.user
-        return Response({"id": u.id, "email": u.email, "full_name": u.get_full_name() or u.username, "is_staff": u.is_staff})
+        return Response(user_payload(request.user))
 
 
 # ---------- contests ----------
