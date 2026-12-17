@@ -333,3 +333,104 @@ class NormalizeTests(APITestCase):
     def test_trailing_whitespace_ignored(self):
         self.assertEqual(normalize("1 2  \r\n3\n\n"), normalize("1 2\n3"))
         self.assertNotEqual(normalize("1 2"), normalize("1  2"))
+
+
+@override_settings(JUDGE_MODE="sync", DEBUG=True, PAYSTACK_SECRET_KEY="", PAYSTACK_CALLBACK_URL="https://x.test/done")
+class StaffApiTests(APITestCase):
+    """The React admin panel's backend: staff-only CRUD + actions."""
+
+    def setUp(self):
+        now = timezone.now()
+        self.staff = User.objects.create_user("boss@x.ke", "boss@x.ke", "S3cure-pass-42", is_staff=True)
+        self.user = User.objects.create_user("player@x.ke", "player@x.ke", "S3cure-pass-42")
+        self.contest = Contest.objects.create(
+            title="Admin Cup", slug="admin-cup", status="published",
+            registration_closes_at=now + timedelta(hours=1),
+            starts_at=now - timedelta(minutes=10), ends_at=now + timedelta(hours=1),
+            entry_fee_kes=Decimal("100.00"),
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P1", statement="s", points=50, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="2\n", is_sample=True, order=1)
+        self.reg = Registration.objects.create(contest=self.contest, user=self.user, track="full", payment_status="paid", amount_kes=Decimal("100"))
+        self.client.force_authenticate(self.staff)
+
+    def test_non_staff_gets_403(self):
+        self.client.force_authenticate(self.user)
+        for url in ("/api/staff/stats/", "/api/staff/contests/", "/api/staff/registrations/", "/api/staff/users/",
+                    "/api/staff/submissions/", "/api/staff/payments/", "/api/staff/teams/"):
+            self.assertEqual(self.client.get(url).status_code, 403, url)
+        self.client.force_authenticate(self.staff)
+
+    def test_stats(self):
+        r = self.client.get("/api/staff/stats/").json()
+        self.assertEqual(r["contests_total"], 1)
+        self.assertEqual(r["registrations_paid"], 1)
+        self.assertEqual(Decimal(r["revenue_kes"]), Decimal("100.00"))
+
+    def test_contest_crud(self):
+        r = self.client.post("/api/staff/contests/", {
+            "slug": "new-cup", "title": "New Cup",
+            "starts_at": "2030-01-01T10:00:00Z", "ends_at": "2030-01-01T14:00:00Z",
+            "registration_closes_at": "2030-01-01T09:00:00Z",
+            "status": "draft", "entry_fee_kes": "250",
+        }, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        slug = r.json()["slug"]
+        # duplicate slug rejected
+        self.assertEqual(self.client.post("/api/staff/contests/", {"slug": slug, "title": "X"}, format="json").status_code, 409)
+        # patch fee + publish
+        p = self.client.patch(f"/api/staff/contests/{slug}/", {"entry_fee_kes": "500", "status": "published"}, format="json")
+        self.assertEqual(p.json()["entry_fee_kes"], "500")
+        self.assertEqual(p.json()["status"], "published")
+        # list includes drafts (staff sees all)
+        slugs = [c["slug"] for c in self.client.get("/api/staff/contests/").json()]
+        self.assertIn(slug, slugs)
+        self.assertEqual(self.client.delete(f"/api/staff/contests/{slug}/").status_code, 204)
+
+    def test_problem_nested_crud(self):
+        r = self.client.post("/api/staff/contests/admin-cup/problems/", {
+            "title": "P2", "statement": "stmt", "points": 75, "order": 2,
+            "tests": [{"input_data": "5\n", "expected_output": "10\n", "is_sample": True, "order": 1},
+                      {"input_data": "9\n", "expected_output": "18\n", "is_sample": False, "order": 2}],
+            "hints": [{"text": "double it", "cost_points": 5, "order": 1}],
+        }, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        pid = r.json()["id"]
+        self.assertEqual(len(r.json()["tests"]), 2)
+        self.assertEqual(len(r.json()["hints"]), 1)
+        # patch replaces children
+        p = self.client.patch(f"/api/staff/problems/{pid}/", {"points": 80, "tests": [{"input_data": "1\n", "expected_output": "2\n", "is_sample": True}], "hints": []}, format="json")
+        self.assertEqual(p.json()["points"], 80)
+        self.assertEqual(len(p.json()["tests"]), 1)
+        self.assertEqual(p.json()["hints"], [])
+        self.assertEqual(self.client.delete(f"/api/staff/problems/{pid}/").status_code, 204)
+
+    def test_registration_actions(self):
+        uid = str(self.reg.uid)
+        # verify + disqualify
+        r = self.client.patch(f"/api/staff/registrations/{uid}/", {"verification_status": "pending", "verification_notes": "check cam"}, format="json")
+        self.assertEqual(r.json()["verification_status"], "pending")
+        r = self.client.patch(f"/api/staff/registrations/{uid}/", {"verification_status": "passed"}, format="json")
+        self.assertEqual(r.json()["verification_status"], "passed")
+        # waive payment on a pending reg
+        reg2 = Registration.objects.create(contest=self.contest, user=User.objects.create_user("p2@x.ke", "p2@x.ke", "x" * 12), payment_status="pending", amount_kes=100)
+        r = self.client.patch(f"/api/staff/registrations/{reg2.uid}/", {"payment_status": "waived"}, format="json")
+        self.assertEqual(r.json()["payment_status"], "waived")
+        # disqualify
+        r = self.client.patch(f"/api/staff/registrations/{uid}/", {"disqualified": True, "disqualified_reason": "cheating"}, format="json")
+        self.assertTrue(r.json()["disqualified"])
+        self.reg.refresh_from_db()
+        self.assertFalse(self.reg.can_compete)
+
+    def test_lists(self):
+        users = self.client.get("/api/staff/users/").json()
+        self.assertTrue(any(u["email"] == "player@x.ke" for u in users))
+        Registration.objects.create(contest=self.contest, user=User.objects.create_user("p3@x.ke", "p3@x.ke", "x" * 12), payment_status="pending", amount_kes=100)
+        regs = self.client.get(f"/api/staff/registrations/?contest={self.contest.slug}").json()
+        self.assertEqual(len(regs), 2)
+        # contest filter on submissions/payments/users
+        self.assertEqual(self.client.get("/api/staff/submissions/?contest=admin-cup").json(), [])
+        teams = self.client.get("/api/staff/teams/").json()
+        self.assertEqual(teams, [])
+        # invalid contest filter just returns empty
+        self.assertEqual(self.client.get("/api/staff/registrations/?contest=nope").json(), [])

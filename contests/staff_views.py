@@ -1,0 +1,425 @@
+"""Staff-only API powering the React admin panel. Mirrors the useful parts of
+Django admin: contests, problems/test cases/hints, registrations, payments,
+submissions, users, teams, and review flags."""
+import json
+
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Count, Sum
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.dateparse import parse_datetime
+from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from .models import (
+    Contest,
+    Hint,
+    Payment,
+    Problem,
+    RecordingChunk,
+    Registration,
+    Submission,
+    Team,
+    TestCase,
+    default_languages,
+)
+
+User = get_user_model()
+
+
+def err(message, code="error", http=400, **extra):
+    return Response({"detail": message, "code": code, **extra}, status=http)
+
+
+def dt(value):
+    if not value:
+        return None
+    parsed = parse_datetime(value)
+    return parsed
+
+
+def contest_admin_payload(c):
+    return {
+        "id": c.id,
+        "slug": c.slug,
+        "title": c.title,
+        "tagline": c.tagline,
+        "description": c.description,
+        "rules": c.rules,
+        "status": c.status,
+        "registration_opens_at": c.registration_opens_at.isoformat() if c.registration_opens_at else None,
+        "registration_closes_at": c.registration_closes_at.isoformat(),
+        "starts_at": c.starts_at.isoformat(),
+        "ends_at": c.ends_at.isoformat(),
+        "freeze_minutes": c.freeze_minutes,
+        "results_released": c.results_released,
+        "entry_fee_kes": str(c.entry_fee_kes),
+        "prize_1": c.prize_1,
+        "prize_2": c.prize_2,
+        "prize_3": c.prize_3,
+        "allow_teams": c.allow_teams,
+        "max_team_size": c.max_team_size,
+        "max_participants": c.max_participants,
+        "allowed_languages": c.allowed_languages,
+        "require_proctoring": c.require_proctoring,
+        "allow_lite_track": c.allow_lite_track,
+        "wrong_attempt_penalty": c.wrong_attempt_penalty,
+        "phase": c.phase(),
+        "registrations": c.registrations.count(),
+        "problems": c.problems.count(),
+        "created_at": c.created_at.isoformat(),
+    }
+
+
+def problem_admin_payload(p):
+    return {
+        "id": p.id,
+        "order": p.order,
+        "title": p.title,
+        "statement": p.statement,
+        "points": p.points,
+        "cpu_time_limit": p.cpu_time_limit,
+        "memory_limit_kb": p.memory_limit_kb,
+        "editorial": p.editorial,
+        "variant_enabled": p.variant_enabled,
+        "tests": [
+            {"id": t.id, "input_data": t.input_data, "expected_output": t.expected_output, "is_sample": t.is_sample, "order": t.order}
+            for t in p.tests.all()
+        ],
+        "hints": [{"id": h.id, "text": h.text, "cost_points": h.cost_points, "order": h.order} for h in p.hints.all()],
+    }
+
+
+def reg_admin_payload(r):
+    return {
+        "uid": str(r.uid),
+        "id": r.id,
+        "contest_slug": r.contest.slug,
+        "user": r.user.email,
+        "user_id": r.user_id,
+        "track": r.track,
+        "payment_status": r.payment_status,
+        "amount_kes": str(r.amount_kes),
+        "verification_status": r.verification_status,
+        "verification_notes": r.verification_notes,
+        "disqualified": r.disqualified,
+        "disqualified_reason": r.disqualified_reason,
+        "proctor_consent": bool(r.proctor_consent_at),
+        "rules_accepted": bool(r.rules_accepted_at),
+        "proctor_setup_ok": bool(r.proctor_setup_ok_at),
+        "team": {"id": r.team_id, "name": r.team.name} if r.team else None,
+        "chunks": r.chunks.count(),
+        "created_at": r.created_at.isoformat(),
+    }
+
+
+def payment_payload(p):
+    return {
+        "id": p.id,
+        "reference": p.reference,
+        "user": p.registration.user.email,
+        "contest": p.registration.contest.slug,
+        "amount_kes": str(p.amount_kes),
+        "status": p.status,
+        "created_at": p.created_at.isoformat(),
+    }
+
+
+def submission_admin_payload(s):
+    return {
+        "id": s.id,
+        "user": s.registration.user.email,
+        "problem": s.problem.title,
+        "problem_id": s.problem_id,
+        "language_id": s.language_id,
+        "status": s.status,
+        "verdict": s.verdict,
+        "passed": s.passed,
+        "total": s.total,
+        "score": s.score,
+        "created_at": s.created_at.isoformat(),
+    }
+
+
+def team_payload(t):
+    return {
+        "id": t.id,
+        "name": t.name,
+        "invite_code": t.invite_code,
+        "contest": t.contest.slug,
+        "captain": t.captain.email,
+        "members": [m.user.email for m in t.members.select_related("user")],
+        "created_at": t.created_at.isoformat(),
+    }
+
+
+class StaffStats(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        now = timezone.now()
+        contests = Contest.objects.all()
+        regs = Registration.objects.all()
+        return Response({
+            "contests_total": contests.count(),
+            "contests_live": contests.filter(status=Contest.Status.PUBLISHED, starts_at__lte=now, ends_at__gte=now).count(),
+            "users_total": User.objects.count(),
+            "registrations_total": regs.count(),
+            "registrations_paid": regs.filter(payment_status=Registration.Pay.PAID).count(),
+            "registrations_pending_pay": regs.filter(payment_status=Registration.Pay.PENDING).count(),
+            "verifications_pending": regs.filter(verification_status=Registration.Verify.PENDING).count(),
+            "submissions_total": Submission.objects.count(),
+            "revenue_kes": str(regs.filter(payment_status=Registration.Pay.PAID).aggregate(t=Sum("amount_kes"))["t"] or 0),
+        })
+
+
+class StaffContests(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        return Response([contest_admin_payload(c) for c in Contest.objects.prefetch_related("problems", "registrations").order_by("-starts_at")])
+
+    def post(self, request):
+        d = request.data
+        slug = (d.get("slug") or "").strip()
+        title = (d.get("title") or "").strip()
+        if not slug or not title:
+            return err("slug and title required.", "invalid")
+        if Contest.objects.filter(slug=slug).exists():
+            return err("Slug already used.", "exists", 409)
+        starts = dt(d.get("starts_at"))
+        ends = dt(d.get("ends_at"))
+        closes = dt(d.get("registration_closes_at"))
+        if not starts or not ends or not closes:
+            return err("starts_at, ends_at and registration_closes_at required.", "invalid")
+        c = Contest.objects.create(
+            slug=slug, title=title,
+            tagline=d.get("tagline", ""), description=d.get("description", ""), rules=d.get("rules", ""),
+            status=d.get("status", Contest.Status.DRAFT),
+            registration_opens_at=dt(d.get("registration_opens_at")),
+            registration_closes_at=closes, starts_at=starts, ends_at=ends,
+            freeze_minutes=int(d.get("freeze_minutes", 15)),
+            results_released=bool(d.get("results_released", False)),
+            entry_fee_kes=d.get("entry_fee_kes", "0"),
+            prize_1=d.get("prize_1", ""), prize_2=d.get("prize_2", ""), prize_3=d.get("prize_3", ""),
+            allow_teams=d.get("allow_teams", True), max_team_size=int(d.get("max_team_size", 3)),
+            max_participants=int(d.get("max_participants", 100)),
+            allowed_languages=d.get("allowed_languages") or default_languages(),
+            require_proctoring=d.get("require_proctoring", True),
+            allow_lite_track=d.get("allow_lite_track", True),
+            wrong_attempt_penalty=int(d.get("wrong_attempt_penalty", 0)),
+        )
+        return Response(contest_admin_payload(c), status=201)
+
+
+class StaffContestDetail(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get_object(self, slug):
+        return get_object_or_404(Contest, slug=slug)
+
+    def get(self, request, slug):
+        c = self.get_object(slug)
+        return Response({**contest_admin_payload(c), "problems": [problem_admin_payload(p) for p in c.problems.prefetch_related("tests", "hints")]})
+
+    def patch(self, request, slug):
+        c = self.get_object(slug)
+        d = request.data
+        fields = {}
+        for k in ("title", "slug", "tagline", "description", "rules", "prize_1", "prize_2", "prize_3"):
+            if k in d:
+                fields[k] = d[k]
+        if "status" in d and d["status"] in dict(Contest.Status.choices):
+            fields["status"] = d["status"]
+        for k in ("registration_opens_at", "registration_closes_at", "starts_at", "ends_at"):
+            if k in d:
+                fields[k] = dt(d[k])
+        for k in ("freeze_minutes", "max_team_size", "max_participants", "wrong_attempt_penalty"):
+            if k in d:
+                fields[k] = int(d[k])
+        for k in ("allow_teams", "allow_lite_track", "require_proctoring", "results_released"):
+            if k in d:
+                fields[k] = bool(d[k])
+        if "entry_fee_kes" in d:
+            fields["entry_fee_kes"] = d["entry_fee_kes"]
+        if "allowed_languages" in d and isinstance(d["allowed_languages"], list):
+            fields["allowed_languages"] = d["allowed_languages"]
+        for k, v in fields.items():
+            setattr(c, k, v)
+        c.save()
+        return Response(contest_admin_payload(c))
+
+    def delete(self, request, slug):
+        self.get_object(slug).delete()
+        return Response(status=204)
+
+
+class StaffProblems(APIView):
+    """Create a problem with nested test cases and hints in one shot."""
+    permission_classes = [IsAdminUser]
+
+    def post(self, request, slug):
+        contest = get_object_or_404(Contest, slug=slug)
+        d = request.data
+        if not d.get("title"):
+            return err("title required.", "invalid")
+        with transaction.atomic():
+            p = Problem.objects.create(
+                contest=contest,
+                order=int(d.get("order", contest.problems.count() + 1)),
+                title=d["title"], statement=d.get("statement", ""),
+                points=int(d.get("points", 100)),
+                cpu_time_limit=float(d.get("cpu_time_limit", 2.0)),
+                memory_limit_kb=int(d.get("memory_limit_kb", 256000)),
+                editorial=d.get("editorial", ""),
+                variant_enabled=bool(d.get("variant_enabled", False)),
+            )
+            _replace_children(p, d)
+        return Response(problem_admin_payload(p), status=201)
+
+
+def _replace_children(problem, d):
+    """Replace test cases and hints if the payload includes them."""
+    if "tests" in d:
+        problem.tests.all().delete()
+        for i, t in enumerate(d["tests"] or [], start=1):
+            TestCase.objects.create(
+                problem=problem,
+                order=int(t.get("order", i)),
+                input_data=t.get("input_data", ""),
+                expected_output=t.get("expected_output", ""),
+                is_sample=bool(t.get("is_sample", False)),
+            )
+    if "hints" in d:
+        problem.hints.all().delete()
+        for i, h in enumerate(d["hints"] or [], start=1):
+            Hint.objects.create(problem=problem, order=int(h.get("order", i)), text=h.get("text", ""), cost_points=int(h.get("cost_points", 10)))
+
+
+class StaffProblemDetail(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get_object(self, pid):
+        return get_object_or_404(Problem, id=pid)
+
+    def patch(self, request, pid):
+        p = self.get_object(pid)
+        d = request.data
+        for k in ("order", "points", "memory_limit_kb"):
+            if k in d:
+                setattr(p, k, int(d[k]))
+        for k in ("cpu_time_limit",):
+            if k in d:
+                setattr(p, k, float(d[k]))
+        for k in ("title", "statement", "editorial"):
+            if k in d:
+                setattr(p, k, d[k])
+        if "variant_enabled" in d:
+            p.variant_enabled = bool(d["variant_enabled"])
+        p.save()
+        with transaction.atomic():
+            _replace_children(p, d)
+        return Response(problem_admin_payload(p))
+
+    def delete(self, request, pid):
+        self.get_object(pid).delete()
+        return Response(status=204)
+
+
+class StaffRegistrations(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = Registration.objects.select_related("user", "contest", "team")
+        contest = request.query_params.get("contest")
+        if contest:
+            qs = qs.filter(contest__slug=contest)
+        return Response([reg_admin_payload(r) for r in qs.order_by("-created_at")[:500]])
+
+
+class StaffRegistrationAction(APIView):
+    """PATCH body: any of {verification_status, verification_notes, disqualified,
+    disqualified_reason, payment_status} — mirrors the admin actions."""
+    permission_classes = [IsAdminUser]
+
+    def patch(self, request, uid):
+        reg = get_object_or_404(Registration.objects.select_related("user", "contest", "team"), uid=uid)
+        d = request.data
+        if "verification_status" in d and d["verification_status"] in dict(Registration.Verify.choices):
+            reg.verification_status = d["verification_status"]
+        if "verification_notes" in d:
+            reg.verification_notes = d["verification_notes"]
+        if "disqualified" in d:
+            reg.disqualified = bool(d["disqualified"])
+        if "disqualified_reason" in d:
+            reg.disqualified_reason = d["disqualified_reason"]
+        if "payment_status" in d and d["payment_status"] in dict(Registration.Pay.choices):
+            reg.payment_status = d["payment_status"]
+        reg.save()
+        return Response(reg_admin_payload(reg))
+
+
+class StaffRegistrationChunks(APIView):
+    """List recording chunks for one registration (staff review playback)."""
+    permission_classes = [IsAdminUser]
+
+    def get(self, request, uid):
+        reg = get_object_or_404(Registration.objects.select_related("user", "contest"), uid=uid)
+        return Response([{
+            "id": c.id, "kind": c.kind, "seq": c.seq,
+            "size_bytes": c.size_bytes, "created_at": c.created_at.isoformat(),
+        } for c in reg.chunks.all()])
+
+
+class StaffUsers(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = User.objects.all().order_by("-date_joined")
+        email = request.query_params.get("q")
+        if email:
+            qs = qs.filter(email__icontains=email)
+        return Response([{
+            "id": u.id, "email": u.email, "full_name": u.get_full_name() or u.username,
+            "is_staff": u.is_staff, "is_active": u.is_active,
+            "registrations": u.registrations.count(),
+            "date_joined": u.date_joined.isoformat() if u.date_joined else None,
+        } for u in qs[:500]])
+
+
+class StaffSubmissions(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = Submission.objects.select_related("registration__user", "problem", "registration__contest")
+        contest = request.query_params.get("contest")
+        if contest:
+            qs = qs.filter(registration__contest__slug=contest)
+        verdict = request.query_params.get("verdict")
+        if verdict:
+            qs = qs.filter(verdict=verdict)
+        return Response([submission_admin_payload(s) for s in qs.order_by("-created_at")[:500]])
+
+
+class StaffPayments(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = Payment.objects.select_related("registration__user", "registration__contest")
+        status_filter = request.query_params.get("status")
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        return Response([payment_payload(p) for p in qs.order_by("-created_at")[:500]])
+
+
+class StaffTeams(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        qs = Team.objects.select_related("contest", "captain").prefetch_related("members__user")
+        contest = request.query_params.get("contest")
+        if contest:
+            qs = qs.filter(contest__slug=contest)
+        return Response([team_payload(t) for t in qs.order_by("-created_at")[:500]])

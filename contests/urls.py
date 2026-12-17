@@ -1,6 +1,7 @@
 from django.urls import path
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
+from . import staff_views as sv
 from . import views as v
 
 urlpatterns = [
@@ -27,6 +28,19 @@ urlpatterns = [
     path("contests/<slug:slug>/proctor/chunks/", v.RecordingChunkView.as_view()),
     path("staff/contests/<slug:slug>/flags/", v.StaffFlagsView.as_view()),
     path("staff/contests/<slug:slug>/chunks/<int:cid>/", v.StaffChunkUrlView.as_view()),
+    # React admin API
+    path("staff/stats/", sv.StaffStats.as_view()),
+    path("staff/contests/", sv.StaffContests.as_view()),
+    path("staff/contests/<slug:slug>/", sv.StaffContestDetail.as_view()),
+    path("staff/contests/<slug:slug>/problems/", sv.StaffProblems.as_view()),
+    path("staff/problems/<int:pid>/", sv.StaffProblemDetail.as_view()),
+    path("staff/registrations/", sv.StaffRegistrations.as_view()),
+    path("staff/registrations/<uuid:uid>/", sv.StaffRegistrationAction.as_view()),
+    path("staff/registrations/<uuid:uid>/chunks/", sv.StaffRegistrationChunks.as_view()),
+    path("staff/users/", sv.StaffUsers.as_view()),
+    path("staff/submissions/", sv.StaffSubmissions.as_view()),
+    path("staff/payments/", sv.StaffPayments.as_view()),
+    path("staff/teams/", sv.StaffTeams.as_view()),
     # payments
     path("payments/verify/", v.PaymentVerify.as_view()),
     path("payments/simulate/", v.PaymentSimulate.as_view()),
