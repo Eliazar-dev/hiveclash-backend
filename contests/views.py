@@ -49,7 +49,7 @@ PROCTOR_KINDS = {
     "paste", "multiple_faces", "no_face", "note",
     "session_started", "upload_backlog", "contest_paused", "contest_resumed",
     "fullscreen_change", "window_resize",
-    "stream_stopped", "noise_warning", "noise_baseline",
+    "stream_stopped", "noise_warning", "noise_baseline", "display_change",
 }
 
 # Server-created only (never accepted from clients, but whitelisted for clarity):
@@ -209,6 +209,20 @@ def contest_payload(contest, user=None, full=False):
         if user and user.is_authenticated:
             reg = contest.registrations.filter(user=user).select_related("team").first()
         data["my_registration"] = reg_payload(reg)
+        data["finalist"] = None
+        if reg and contest.phase() == "ended":
+            # Top-5 prize-eligible leaderboard rows get the verification step
+            # (Google Meet link + Kahoot check run by staff).
+            for row in build_leaderboard(contest, include_reg_ids=True)[:5]:
+                ids = row.pop("_reg_ids", [])
+                if reg.id in ids and row["prize_eligible"]:
+                    data["finalist"] = {
+                        "rank": row["rank"],
+                        "name": row["name"],
+                        "meet_url": contest.verification_meet_url or None,
+                        "verification_status": reg.verification_status,
+                    }
+                    break
     return data
 
 

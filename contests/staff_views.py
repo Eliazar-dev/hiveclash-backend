@@ -67,6 +67,7 @@ def contest_admin_payload(c):
         "prize_1": c.prize_1,
         "prize_2": c.prize_2,
         "prize_3": c.prize_3,
+        "verification_meet_url": c.verification_meet_url,
         "allow_teams": c.allow_teams,
         "max_team_size": c.max_team_size,
         "max_participants": c.max_participants,
@@ -253,7 +254,7 @@ class StaffContestDetail(APIView):
         c = self.get_object(slug)
         d = request.data
         fields = {}
-        for k in ("title", "slug", "tagline", "description", "rules", "prize_1", "prize_2", "prize_3"):
+        for k in ("title", "slug", "tagline", "description", "rules", "prize_1", "prize_2", "prize_3", "verification_meet_url"):
             if k in d:
                 fields[k] = d[k]
         if "status" in d and d["status"] in dict(Contest.Status.choices):

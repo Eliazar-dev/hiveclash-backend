@@ -49,6 +49,7 @@ class Contest(models.Model):
     prize_1 = models.CharField(max_length=120, blank=True, help_text="e.g. KES 20,000 + laptop bag")
     prize_2 = models.CharField(max_length=120, blank=True)
     prize_3 = models.CharField(max_length=120, blank=True)
+    verification_meet_url = models.URLField(max_length=300, blank=True, help_text="Google Meet link shown only to the top-5 finalists after the contest ends.")
 
     allow_teams = models.BooleanField(default=True)
     max_team_size = models.PositiveIntegerField(default=3)

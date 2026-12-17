@@ -888,3 +888,52 @@ class LoadContestTests(APITestCase):
         with self.assertRaises(CommandError):
             call_command("load_contest", path, starts="2030-01-10 14:00", hours=1, verbosity=0)
         self.assertFalse(Contest.objects.filter(slug="cup-test").exists())
+
+
+class FinalistTests(APITestCase):
+    """Top-5 finalist block in the contest payload after the contest ends."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        now = timezone.now()
+        self.contest = Contest.objects.create(
+            title="Final Cup", slug="final-cup", status="published",
+            registration_closes_at=now - timedelta(hours=3),
+            starts_at=now - timedelta(hours=2), ends_at=now - timedelta(minutes=5),
+            entry_fee_kes=Decimal("0"), verification_meet_url="https://meet.google.com/abc-defg-hij",
+        )
+        self.problem = Problem.objects.create(contest=self.contest, title="P", statement="s", points=100, order=1)
+        TestCase.objects.create(problem=self.problem, input_data="1\n", expected_output="1\n", is_sample=True, order=1)
+        self.top = User.objects.create_user("top@x.ke", "top@x.ke", "S3cure-pass-42", first_name="Top")
+        self.mid = User.objects.create_user("mid@x.ke", "mid@x.ke", "S3cure-pass-42")
+        for u, score in ((self.top, 100), (self.mid, 40)):
+            reg = Registration.objects.create(
+                contest=self.contest, user=u, track="full",
+                payment_status="waived", amount_kes=0, rules_accepted_at=now,
+            )
+            Submission.objects.create(
+                registration=reg, problem=self.problem, language_id=71,
+                source_code="print(1)", status="done", verdict="accepted",
+                passed=1, total=1, score=score,
+            )
+        self.client.force_authenticate(self.top)
+
+    def test_top_reg_sees_finalist_with_meet(self):
+        r = self.client.get("/api/contests/final-cup/")
+        self.assertEqual(r.status_code, 200)
+        f = r.json()["finalist"]
+        self.assertIsNotNone(f)
+        self.assertEqual(f["rank"], 1)
+        self.assertEqual(f["meet_url"], "https://meet.google.com/abc-defg-hij")
+
+    def test_second_place_also_finalist(self):
+        # rank 2 is still inside the top 5
+        self.client.force_authenticate(self.mid)
+        r = self.client.get("/api/contests/final-cup/")
+        self.assertEqual(r.json()["finalist"]["rank"], 2)
+
+    def test_no_finalist_while_running(self):
+        Contest.objects.filter(slug="final-cup").update(ends_at=timezone.now() + timedelta(hours=1))
+        r = self.client.get("/api/contests/final-cup/")
+        self.assertIsNone(r.json()["finalist"])
