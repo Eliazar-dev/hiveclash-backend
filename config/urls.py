@@ -1,14 +1,11 @@
 from django.contrib import admin
-from django.http import JsonResponse
 from django.urls import include, path
-
-
-def health(_request):
-    return JsonResponse({"ok": True, "service": "techive-contests"})
+from config.status import health, status_page
 
 
 urlpatterns = [
-    path("", health),
+    path("", status_page),
+    path("api/health/", health),
     path("admin/", admin.site.urls),
     path("api/", include("contests.urls")),
 ]
